@@ -1,0 +1,207 @@
+sim_name: Laser1D
+mesh:
+  ndim: 1
+  geometry: cartesian
+  xmin: 0.0
+  xmax: 0.01
+  ymin: 0.0
+  ymax: 0.008
+  nxb: 16
+  nyb: 16
+  nblockx: 4
+  nblocky: 2
+  lrefine_min: 1
+  lrefine_max: 4
+  refine_vars:
+  - dens
+  - tele
+  bc_xl: outflow
+  bc_xr: outflow
+  bc_yl: outflow
+  bc_yr: outflow
+background: cham
+materials:
+- name: cham
+  label: Helium (chamber gas)
+  A: 4.002602
+  Z: 2.0
+  Zmin: null
+  gamma: null
+  rho: 1.0e-06
+  tele: 290.11375
+  tion: 290.11375
+  trad: 290.11375
+  eos_type: eos_tab
+  eos_subtype: ionmix4
+  eos_table: he-imx-005.cn4
+  use_opacity: true
+  op_absorb: op_tabpa
+  op_emiss: op_tabpe
+  op_trans: op_tabro
+  op_filetype: ionmix4
+  op_file: he-imx-005.cn4
+  elements: []
+- name: ch
+  label: Polystyrene (CH), check table name
+  A: 6.509499999999999
+  Z: 3.5
+  Zmin: 0.02
+  gamma: null
+  rho: 1.05
+  tele: 290.11375
+  tion: 290.11375
+  trad: 290.11375
+  eos_type: eos_tab
+  eos_subtype: ionmix4
+  eos_table: polystyrene-imx-001.cn4
+  use_opacity: true
+  op_absorb: op_tabpa
+  op_emiss: op_tabpe
+  op_trans: op_tabro
+  op_filetype: ionmix4
+  op_file: polystyrene-imx-001.cn4
+  elements:
+  - symbol: C
+    Z: 6
+    A: 12.011
+    fraction: 1
+  - symbol: H
+    Z: 1
+    A: 1.008
+    fraction: 1
+- name: targ
+  label: Aluminium
+  A: 26.9815386
+  Z: 13.0
+  Zmin: 0.02
+  gamma: null
+  rho: 2.7
+  tele: 290.11375
+  tion: 290.11375
+  trad: 290.11375
+  eos_type: eos_tab
+  eos_subtype: ionmix4
+  eos_table: al-imx-003.cn4
+  use_opacity: true
+  op_absorb: op_tabpa
+  op_emiss: op_tabpe
+  op_trans: op_tabro
+  op_filetype: ionmix4
+  op_file: al-imx-003.cn4
+  elements: []
+regions:
+- material: ch
+  shape: layer
+  xmin: 0.005
+  xmax: 0.0055
+  ymin: 0.0
+  ymax: 0.0
+  x0: 0.0
+  y0: 0.0
+  radius: 0.0
+  comment: ablator
+- material: targ
+  shape: layer
+  xmin: 0.0055
+  xmax: 0.007
+  ymin: 0.0
+  ymax: 0.0
+  x0: 0.0
+  y0: 0.0
+  radius: 0.0
+  comment: Al
+laser:
+  enabled: true
+  max_ray_count: 10000
+  grad_order: 2
+  laser3Din2D: true
+  wedge_angle: 0.1
+  use_laser_io: true
+  pulses:
+  - times:
+    - 0.0
+    - 1.0e-10
+    - 1.0e-09
+    - 1.1e-09
+    powers:
+    - 0.0
+    - 1000000000.0
+    - 1000000000.0
+    - 0.0
+    mode: power
+  beams:
+  - pulse: 1
+    wavelength: 1.053
+    placement: angle
+    target_x: 0.005
+    target_y: 0.006
+    angle: 0.0
+    lens_distance: null
+    lens:
+    - 0.1
+    - 0.0
+    - -0.1
+    target:
+    - 0.0
+    - 0.0
+    - 0.006
+    lens_semi_axis_major: 0.001
+    target_semi_axis_major: 0.001
+    target_semi_axis_minor: 0.001
+    cross_section: uniform
+    gaussian_exponent: 4.0
+    spot_by_fwhm: false
+    fwhm: 0.0
+    gaussian_radius_major: 0.00075
+    gaussian_radius_minor: 0.00075
+    number_of_rays: 1
+    grid_type: regular1D
+    grid_n_radial_tics: 64
+    torsion_angle: 0.0
+    torsion_axis: x
+physics:
+  three_t: true
+  radiation: true
+  rt_group_bounds:
+  - 0.1
+  - 1.0
+  - 10.0
+  - 100.0
+  - 1000.0
+  - 10000.0
+  - 100000.0
+  rt_fl_mode: fl_harmonic
+  rt_fl_coef: 1.0
+  rt_bc:
+  - vacuum
+  - vacuum
+  conduction: true
+  cond_fl_mode: fl_larsen
+  cond_fl_coef: 0.06
+  heat_exchange: true
+  tmax: 2.0e-09
+  cfl: 0.4
+  dtinit: 1.0e-15
+  dtmin: 1.0e-16
+  dtmax: 3.0e-09
+  smallx: 1.0e-99
+output:
+  basenm: laser1d_
+  log_file: laser1d.log
+  run_comment: 1D multilayer
+  checkpoint_interval_time: 1.0
+  checkpoint_interval_step: 1000
+  plot_interval_time: 1.0e-11
+  plot_interval_step: 100
+  plot_vars:
+  - dens
+  - depo
+  - tele
+  - tion
+  - trad
+  - ye
+  - sumy
+  plot_materials: true
+  tables_dir: ''
+  cluster_table_dir: ''
+extra_par: {}
