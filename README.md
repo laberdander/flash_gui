@@ -1,1 +1,87 @@
-# flash_gui
+# flash_gui: FLASH Interface (flashgen)
+
+Builds the files for a FLASH 4.8 simulation from a project description:
+`Config`, `flash.par`, `Simulation_data.F90`, `Simulation_init.F90`,
+`Simulation_initBlock.F90`, plus the matching setup line and a README.
+Modelled on the LaserSlab example; any number of materials and regions
+(layer, rectangle, circle/sphere) in 1D and 2D.
+
+## Installation
+
+    pip install -r requirements.txt      # PyYAML, PyQt6 (PyQt5 works too)
+
+## Usage
+
+GUI:
+
+    python -m flashgen                    # starts with the LaserSlab example
+    python -m flashgen examples/foam.yaml
+
+Tabs: Domain & mesh, Materials, Regions, Laser, Physics & time, Output,
+Files (live preview of every generated file). On the right: geometry preview
+with the laser's central ray, 1/e-intensity rays and outermost rays.
+"Generate files …" writes a folder `<simulation name>/` that goes to
+`<FLASH>/source/Simulation/SimulationMain/` on the cluster. The project file
+(`project.yaml`) is stored next to it.
+
+Command line (no GUI):
+
+    python -m flashgen examples/multilayer.yaml output/LaserMultiLayer
+
+## Materials
+
+- **Composition:** the "Composition …" button builds a material from elements
+  (type a formula such as `C5H8O2` or pick elements). Mean A and Z are
+  computed as atom-fraction weighted means and written together with
+  `ms_<name>ZElems_i`, `AElems_i`, `Fractions_i`, `NumElems`.
+- **Library:** built-in entries plus your own. "Save selected to library"
+  stores a material in `~/.flashgen/materials.yaml` (marked ★ in the list).
+- **Tables on the cluster:** in the Output tab, set "Table folder on the
+  cluster", e.g. `/tmp/lwegert`. flash.par then refers to every table as
+  `/tmp/lwegert/<file>` and Config gets no `DATAFILES`. Leave it empty to
+  keep the tables next to Config (copied via `DATAFILES`).
+
+Where a material ends up:
+
+| Place | What |
+|---|---|
+| setup line | `species=cham,targ,...` |
+| Config | `sim_rho<Name>`, `sim_tele<Name>`, `sim_tion<Name>`, `sim_trad<Name>`, `DATAFILES` |
+| Simulation_data | constant `SIM_MAT_<NAME>`, state arrays |
+| Simulation_init | reads the runtime parameters, links them to `<NAME>_SPEC` |
+| Simulation_initBlock | background + regions in order, the last one wins |
+| flash.par | `ms_<name>...`, `eos_<name>...`, `op_<name>...`, start values, `plot_var` |
+
+## Laser
+
+- **Placement:** give the target point (grid coordinates) and an angle. 0° =
+  the beam travels along +y (in r-z: along the axis, upwards), positive angles
+  put the lens on the +x side, 180° = along −y. In 1D: 0° = along +x,
+  180° = along −x. With an empty lens distance the lens is put just outside the
+  domain (the whole lens disc, plus 2 % of the domain size); a lens inside the
+  domain is reported as an error. "Manual" placement takes FLASH's lens/target
+  coordinates directly (in r-z: X = r, Z = z).
+- **Spot size:** either the Gaussian (1/e) radius or the FWHM, with
+  R = FWHM / (2 · ln2^(1/(2γ))), γ = super-Gaussian exponent.
+- **Power or peak intensity:** each pulse is given either as power [W] (what
+  FLASH wants) or as peak intensity I0 [W/cm²]. Intensities are converted with
+  P = I0 · A, where A is the integral of exp(−[(x/Rx)² + (y/Ry)²]^γ) over the
+  target ellipse (FLASH only launches rays inside the target semi-axes). Only
+  in 2D cylindrical geometry (3D-in-2D ray trace).
+
+Geometry values (`sim_reg<i>_xmin` …) and material start values are runtime
+parameters, so they can be changed in `flash.par` without recompiling. A new
+material or region needs a new `setup` + `make`.
+
+## Limits
+
+- 1D (cartesian, spherical) and 2D (cartesian, cylindrical) only; no 3D yet.
+- Hydro, EOS and conduction details use the LaserSlab values. Other values go
+  into `extra_par` in the project file.
+- Table names in the material library other than Al and He are placeholders.
+- Tested: the generated Fortran compiles with gfortran against stub interfaces.
+
+## Screenshots
+
+![Laser tab](docs/screenshot_laser.png)
+![Materials tab](docs/screenshot_materials.png)

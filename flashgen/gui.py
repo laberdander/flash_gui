@@ -1,0 +1,1591 @@
+"""PyQt GUI for flashgen (HELIOS-style: one tab per topic, live geometry preview).
+
+Start with:  python -m flashgen      (or  python -m flashgen.gui)
+Units are FLASH units (cgs): cm, g/cm^3, K, s; laser power in W, intensity in W/cm^2.
+"""
+from __future__ import annotations
+
+import copy
+import math
+import os
+import sys
+
+try:
+    from PyQt6 import QtCore, QtGui, QtWidgets
+    from PyQt6.QtCore import Qt
+except ImportError:  # pragma: no cover
+    from PyQt5 import QtCore, QtGui, QtWidgets  # type: ignore
+    from PyQt5.QtCore import Qt  # type: ignore
+
+from . import library
+from .elements import ELEMENTS, SYMBOLS, parse_formula
+from .generator import (generate, make_config, make_data, make_init, make_initblock,
+                        make_par, setup_command)
+from .laser import fwhm_from_radius, radius_from_fwhm
+from .model import (EOS_TYPES, GEOMETRIES, SHAPES, TABLE_TYPES, Beam, Element, Material,
+                    Project, Pulse, Region, resolve_beam)
+
+W = QtWidgets
+
+COLORS = ["#9e9e9e", "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
+          "#8c564b", "#e377c2", "#17becf", "#bcbd22"]
+
+
+def ffmt(x) -> str:
+    if x is None:
+        return ""
+    x = float(x)
+    if x == 0:
+        return "0"
+    return f"{x:.12g}"
+
+
+class FloatEdit(W.QLineEdit):
+    """Line edit for floats, accepts 1e-4 notation. Empty -> None if optional."""
+    def __init__(self, value=0.0, optional=False):
+        super().__init__()
+        self.optional = optional
+        self.setValue(value)
+        self.setMaximumWidth(160)
+
+    def setValue(self, v):
+        self.setText(ffmt(v))
+
+    def value(self):
+        t = self.text().strip().replace(",", ".")
+        if not t and self.optional:
+            return None
+        try:
+            return float(t)
+        except ValueError:
+            return None if self.optional else 0.0
+
+
+def floats(text: str) -> list[float]:
+    out = []
+    for t in text.replace(";", " ").replace(",", " ").split():
+        try:
+            out.append(float(t))
+        except ValueError:
+            pass
+    return out
+
+
+def words(text: str) -> list[str]:
+    return [t for t in text.replace(",", " ").split() if t]
+
+
+# ----------------------------------------------------------------- geometry preview
+class Preview(W.QWidget):
+    def __init__(self):
+        super().__init__()
+        self.project: Project | None = None
+        self.setMinimumSize(320, 320)
+
+    def show_project(self, p: Project):
+        self.project = p
+        self.update()
+
+    def paintEvent(self, ev):
+        p = self.project
+        qp = QtGui.QPainter(self)
+        qp.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        pal = self.palette()
+        qp.fillRect(self.rect(), pal.color(QtGui.QPalette.ColorRole.Base))
+        if p is None or not p.materials:
+            return
+        colors = {m.name: QtGui.QColor(COLORS[i % len(COLORS)])
+                  for i, m in enumerate(p.materials)}
+        me = p.mesh
+        x0, x1 = me.xmin, me.xmax
+        if me.ndim == 1:
+            y0, y1 = 0.0, (x1 - x0) * 0.15 or 1.0
+        else:
+            y0, y1 = me.ymin, me.ymax
+        if x1 <= x0 or y1 <= y0:
+            qp.drawText(20, 30, "Invalid domain (max <= min)")
+            return
+        laser2d = p.laser.enabled and me.ndim == 2 and p.laser.beams
+        legend_rows = (len(p.materials) + 2) // 3 + (1 if laser2d else 0)
+        legend_h = 22 * legend_rows + 10
+        pad = 0.06 * max(x1 - x0, y1 - y0)       # show a bit outside the domain
+        m = 60
+        aw, ah = self.width() - m - 20, self.height() - m - 20 - legend_h
+        s = min(aw / (x1 - x0 + 2 * pad), ah / (y1 - y0 + 2 * pad))
+        ox, oy = m + pad * s, 20 + (y1 - y0 + pad) * s
+
+        def tx(x):
+            return ox + (x - x0) * s
+
+        def ty(y):
+            return oy - (y - y0) * s
+
+        dom = QtCore.QRectF(tx(x0), ty(y1), (x1 - x0) * s, (y1 - y0) * s)
+        view = dom.adjusted(-pad * s, -pad * s, pad * s, pad * s)
+        qp.save()
+        qp.setClipRect(dom)
+        qp.fillRect(dom, colors.get(p.background, QtGui.QColor("#ccc")).lighter(150))
+        for r in p.regions:
+            c = colors.get(r.material, QtGui.QColor("black"))
+            qp.setBrush(c)
+            qp.setPen(QtGui.QPen(c.darker(150), 1))
+            if me.ndim == 1:
+                qp.drawRect(QtCore.QRectF(tx(r.xmin), ty(y1), (r.xmax - r.xmin) * s, (y1 - y0) * s))
+            elif r.shape == "layer":
+                qp.drawRect(QtCore.QRectF(tx(x0), ty(r.ymax), (x1 - x0) * s, (r.ymax - r.ymin) * s))
+            elif r.shape == "rect":
+                qp.drawRect(QtCore.QRectF(tx(r.xmin), ty(r.ymax), (r.xmax - r.xmin) * s,
+                                          (r.ymax - r.ymin) * s))
+            elif r.shape == "circle":
+                qp.drawEllipse(QtCore.QPointF(tx(r.x0), ty(r.y0)), r.radius * s, r.radius * s)
+        qp.restore()
+
+        # laser rays: central, 1/e and outermost
+        if laser2d:
+            qp.save()
+            qp.setClipRect(view)
+            for b in p.laser.beams:
+                try:
+                    g = resolve_beam(b, me)
+                except Exception:  # noqa: BLE001
+                    continue
+                (lx, ly), (tx_, ty_) = g.lens2d, g.target2d
+                d = math.hypot(tx_ - lx, ty_ - ly)
+                if d <= 0:
+                    continue
+                ux, uy = (tx_ - lx) / d, (ty_ - ly) / d
+                nx, ny = -uy, ux
+                Ls, Ts = b.lens_semi_axis_major, b.target_semi_axis_major
+                R = b.radii()[0]
+                ext = 2.0 * max(x1 - x0, y1 - y0) / max(d, 1e-30) + 1.0
+
+                def ray(off_l, off_t, pen):
+                    ax, ay = lx + off_l * nx, ly + off_l * ny
+                    bx, by = tx_ + off_t * nx, ty_ + off_t * ny
+                    ex, ey = ax + (bx - ax) * ext, ay + (by - ay) * ext
+                    qp.setPen(pen)
+                    qp.drawLine(QtCore.QPointF(tx(ax), ty(ay)), QtCore.QPointF(tx(ex), ty(ey)))
+
+                red = QtGui.QColor("#e00000")
+                for sgn in (-1, 1):
+                    ray(sgn * Ls, sgn * Ts, QtGui.QPen(red.darker(160), 1, Qt.PenStyle.DotLine))
+                    if Ts > 0:
+                        ray(sgn * Ls * R / Ts, sgn * R,
+                            QtGui.QPen(QtGui.QColor("#ff8c00"), 1.5, Qt.PenStyle.DashLine))
+                ray(0.0, 0.0, QtGui.QPen(red, 2))
+                qp.setBrush(red)
+                qp.drawEllipse(QtCore.QPointF(tx(tx_), ty(ty_)), 3, 3)
+            qp.restore()
+
+        qp.setBrush(Qt.BrushStyle.NoBrush)
+        qp.setPen(pal.color(QtGui.QPalette.ColorRole.Text))
+        qp.drawRect(dom)
+        # axes in micron
+        f = qp.font()
+        f.setPointSize(8)
+        qp.setFont(f)
+        um = 1e4
+        for i in range(5):
+            xv = x0 + (x1 - x0) * i / 4
+            qp.drawText(QtCore.QPointF(tx(xv) - 12, view.bottom() + 14), f"{xv * um:.4g}")
+            if me.ndim == 2:
+                yv = y0 + (y1 - y0) * i / 4
+                qp.drawText(QtCore.QPointF(4, ty(yv) + 4), f"{yv * um:.4g}")
+        xl = {"cylindrical": "r [µm]", "spherical": "r [µm]"}.get(me.geometry, "x [µm]")
+        yl = "z [µm]" if me.geometry == "cylindrical" else "y [µm]"
+        qp.drawText(QtCore.QPointF(dom.center().x() - 15, view.bottom() + 28), xl)
+        if me.ndim == 2:
+            qp.drawText(QtCore.QPointF(4, view.top() - 4), yl)
+        # legend
+        ly = view.bottom() + 40
+        for i, mat in enumerate(p.materials):
+            cx = m + (i % 3) * 120
+            cy = ly + (i // 3) * 22
+            c = colors[mat.name]
+            qp.fillRect(QtCore.QRectF(cx, cy, 14, 14),
+                        c.lighter(150) if mat.name == p.background else c)
+            qp.drawText(QtCore.QPointF(cx + 18, cy + 11),
+                        mat.name + (" (backgr.)" if mat.name == p.background else ""))
+        if laser2d:
+            cy = ly + ((len(p.materials) + 2) // 3) * 22
+            items = [("central ray", QtGui.QPen(QtGui.QColor("#e00000"), 2)),
+                     ("1/e intensity", QtGui.QPen(QtGui.QColor("#ff8c00"), 1.5, Qt.PenStyle.DashLine)),
+                     ("outermost ray", QtGui.QPen(QtGui.QColor("#e00000").darker(160), 1,
+                                                  Qt.PenStyle.DotLine))]
+            for i, (txt, pen) in enumerate(items):
+                cx = m + i * 120
+                qp.setPen(pen)
+                qp.drawLine(QtCore.QPointF(cx, cy + 7), QtCore.QPointF(cx + 16, cy + 7))
+                qp.setPen(pal.color(QtGui.QPalette.ColorRole.Text))
+                qp.drawText(QtCore.QPointF(cx + 20, cy + 11), txt)
+
+
+# ----------------------------------------------------------------- mesh tab
+class MeshTab(W.QWidget):
+    changed = QtCore.pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        lay = W.QFormLayout(self)
+        self.name = W.QLineEdit()
+        self.ndim = W.QComboBox()
+        self.ndim.addItems(["1", "2"])
+        self.geom = W.QComboBox()
+        self.xmin, self.xmax, self.ymin, self.ymax = (FloatEdit() for _ in range(4))
+        self.nxb, self.nyb, self.nbx, self.nby, self.lmin, self.lmax = (W.QSpinBox() for _ in range(6))
+        for sp in (self.nxb, self.nyb):
+            sp.setRange(4, 512)
+            sp.setSingleStep(4)
+        for sp in (self.nbx, self.nby):
+            sp.setRange(1, 1000)
+        for sp in (self.lmin, self.lmax):
+            sp.setRange(1, 20)
+        self.refine = W.QLineEdit()
+        self.bc = {k: W.QComboBox() for k in ("xl", "xr", "yl", "yr")}
+        for c in self.bc.values():
+            c.addItems(["reflect", "outflow", "periodic", "axisymmetric"])
+        lay.addRow("Simulation name", self.name)
+        lay.addRow("Dimensions", self.ndim)
+        lay.addRow("Geometry", self.geom)
+        lay.addRow("xmin [cm]", self.xmin)
+        lay.addRow("xmax [cm]", self.xmax)
+        lay.addRow("ymin [cm]", self.ymin)
+        lay.addRow("ymax [cm]", self.ymax)
+        lay.addRow("Cells per block x (nxb)", self.nxb)
+        lay.addRow("Cells per block y (nyb)", self.nyb)
+        lay.addRow("Blocks x (nblockx)", self.nbx)
+        lay.addRow("Blocks y (nblocky)", self.nby)
+        lay.addRow("lrefine_min", self.lmin)
+        lay.addRow("lrefine_max", self.lmax)
+        lay.addRow("Refinement variables", self.refine)
+        for k, c in self.bc.items():
+            lay.addRow(f"Hydro boundary {k}", c)
+        self.ndim.currentIndexChanged.connect(self._ndim_changed)
+        for w in (self.name, self.xmin, self.xmax, self.ymin, self.ymax, self.refine):
+            w.editingFinished.connect(self.changed)
+        for w in (self.nxb, self.nyb, self.nbx, self.nby, self.lmin, self.lmax):
+            w.valueChanged.connect(self.changed)
+        for w in [self.geom, *self.bc.values()]:
+            w.currentIndexChanged.connect(self.changed)
+
+    def _ndim_changed(self):
+        nd = int(self.ndim.currentText())
+        cur = self.geom.currentText()
+        self.geom.blockSignals(True)
+        self.geom.clear()
+        self.geom.addItems(GEOMETRIES[nd])
+        if cur in GEOMETRIES[nd]:
+            self.geom.setCurrentText(cur)
+        self.geom.blockSignals(False)
+        for w in (self.ymin, self.ymax, self.nyb, self.nby, self.bc["yl"], self.bc["yr"]):
+            w.setEnabled(nd >= 2)
+        self.changed.emit()
+
+    def load(self, p: Project):
+        m = p.mesh
+        self.blockSignals(True)
+        self.name.setText(p.sim_name)
+        self.ndim.setCurrentText(str(m.ndim))
+        self._ndim_changed()
+        self.geom.setCurrentText(m.geometry)
+        for w, v in ((self.xmin, m.xmin), (self.xmax, m.xmax), (self.ymin, m.ymin),
+                     (self.ymax, m.ymax)):
+            w.setValue(v)
+        for w, v in ((self.nxb, m.nxb), (self.nyb, m.nyb), (self.nbx, m.nblockx),
+                     (self.nby, m.nblocky), (self.lmin, m.lrefine_min), (self.lmax, m.lrefine_max)):
+            w.setValue(v)
+        self.refine.setText(", ".join(m.refine_vars))
+        for k in self.bc:
+            self.bc[k].setCurrentText(getattr(m, "bc_" + k))
+        self.blockSignals(False)
+
+    def store(self, p: Project):
+        m = p.mesh
+        p.sim_name = self.name.text().strip()
+        m.ndim = int(self.ndim.currentText())
+        m.geometry = self.geom.currentText()
+        m.xmin, m.xmax, m.ymin, m.ymax = (w.value() for w in (self.xmin, self.xmax, self.ymin, self.ymax))
+        m.nxb, m.nyb, m.nblockx, m.nblocky = self.nxb.value(), self.nyb.value(), self.nbx.value(), self.nby.value()
+        m.lrefine_min, m.lrefine_max = self.lmin.value(), self.lmax.value()
+        m.refine_vars = words(self.refine.text())
+        for k, c in self.bc.items():
+            setattr(m, "bc_" + k, c.currentText())
+
+
+# ----------------------------------------------------------------- element dialog
+class ElementsDialog(W.QDialog):
+    """Build a material from elements; mean A and Z are computed."""
+
+    def __init__(self, parent, elements: list[Element], title: str):
+        super().__init__(parent)
+        self.setWindowTitle(f"Composition of {title}")
+        self.resize(560, 420)
+        v = W.QVBoxLayout(self)
+        frow = W.QHBoxLayout()
+        frow.addWidget(W.QLabel("Formula:"))
+        self.formula = W.QLineEdit()
+        self.formula.setPlaceholderText("e.g. C5H8O2 (numbers = atom fractions)")
+        bparse = W.QPushButton("Fill from formula")
+        frow.addWidget(self.formula)
+        frow.addWidget(bparse)
+        v.addLayout(frow)
+        self.table = W.QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Element", "Z", "A", "Atom fraction"])
+        self.table.horizontalHeader().setSectionResizeMode(W.QHeaderView.ResizeMode.Stretch)
+        v.addWidget(self.table)
+        brow = W.QHBoxLayout()
+        badd, bdel = W.QPushButton("+ Element"), W.QPushButton("− Element")
+        brow.addWidget(badd)
+        brow.addWidget(bdel)
+        brow.addStretch()
+        v.addLayout(brow)
+        self.result = W.QLabel()
+        v.addWidget(self.result)
+        note = W.QLabel("Fractions are atom (number) fractions and need not add up to 1. "
+                        "Mean A = Σ fᵢAᵢ / Σ fᵢ, mean Z = Σ fᵢZᵢ / Σ fᵢ. "
+                        "An empty list turns the material back into a single element.")
+        note.setWordWrap(True)
+        v.addWidget(note)
+        bb = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Ok
+                                | W.QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+        badd.clicked.connect(lambda: self._add(Element()))
+        bdel.clicked.connect(self._del)
+        bparse.clicked.connect(self._parse)
+        self.table.itemChanged.connect(lambda *_: self._update())
+        self._busy = False
+        for e in elements:
+            self._add(e)
+        self._update()
+
+    def _add(self, e: Element):
+        self._busy = True
+        r = self.table.rowCount()
+        self.table.insertRow(r)
+        cb = W.QComboBox()
+        cb.addItems(SYMBOLS)
+        cb.setCurrentText(e.symbol)
+        cb.currentTextChanged.connect(lambda sym, cb=cb: self._symbol_changed(cb, sym))
+        self.table.setCellWidget(r, 0, cb)
+        self.table.setItem(r, 1, W.QTableWidgetItem(str(int(e.Z))))
+        self.table.setItem(r, 2, W.QTableWidgetItem(ffmt(e.A)))
+        self.table.setItem(r, 3, W.QTableWidgetItem(ffmt(e.fraction)))
+        self._busy = False
+        self._update()
+
+    def _symbol_changed(self, cb, sym):
+        for r in range(self.table.rowCount()):
+            if self.table.cellWidget(r, 0) is cb and sym in ELEMENTS:
+                z, a = ELEMENTS[sym]
+                self._busy = True
+                self.table.item(r, 1).setText(str(z))
+                self.table.item(r, 2).setText(ffmt(a))
+                self._busy = False
+        self._update()
+
+    def _del(self):
+        r = self.table.currentRow()
+        if r >= 0:
+            self.table.removeRow(r)
+            self._update()
+
+    def _parse(self):
+        try:
+            parts = parse_formula(self.formula.text())
+        except ValueError as e:
+            W.QMessageBox.warning(self, "Formula", str(e))
+            return
+        self.table.setRowCount(0)
+        for sym, n in parts:
+            z, a = ELEMENTS[sym]
+            self._add(Element(symbol=sym, Z=z, A=a, fraction=n))
+
+    def elements(self) -> list[Element]:
+        out = []
+        for r in range(self.table.rowCount()):
+            sym = self.table.cellWidget(r, 0).currentText()
+            vals = [floats(self.table.item(r, c).text() if self.table.item(r, c) else "")
+                    for c in (1, 2, 3)]
+            z, a, f = (v[0] if v else 0.0 for v in vals)
+            out.append(Element(symbol=sym, Z=int(round(z)), A=a, fraction=f))
+        return out
+
+    def _update(self):
+        if self._busy:
+            return
+        m = Material(elements=self.elements())
+        if m.elements:
+            m.update_from_elements()
+            self.result.setText(f"<b>{m.formula()}</b>: mean A = {m.A:.6g}, mean Z = {m.Z:.6g}")
+        else:
+            self.result.setText("No elements: A and Z are entered directly in the table.")
+
+
+# ----------------------------------------------------------------- material tab
+MAT_COLS = [("name", "Name (≤4)"), ("label", "Label"), ("elements", "Composition"),
+            ("A", "A"), ("Z", "Z"),
+            ("Zmin", "Zmin"), ("gamma", "γ (eos_gam)"), ("rho", "ρ [g/cm³]"),
+            ("tele", "Te [K]"), ("tion", "Ti [K]"), ("trad", "Trad [K]"),
+            ("eos_type", "EOS"), ("eos_subtype", "EOS table type"), ("eos_table", "EOS table file"),
+            ("use_opacity", "Opacity"), ("op_filetype", "Opacity type"), ("op_file", "Opacity file"),
+            ("op_absorb", "Absorb"), ("op_emiss", "Emiss"), ("op_trans", "Trans")]
+FLOAT_FIELDS = {"A", "Z", "Zmin", "gamma", "rho", "tele", "tion", "trad"}
+COMBO_FIELDS = {"eos_type": EOS_TYPES, "eos_subtype": TABLE_TYPES, "op_filetype": TABLE_TYPES,
+                "op_absorb": ["op_tabpa", "op_constant"], "op_emiss": ["op_tabpe", "op_constant"],
+                "op_trans": ["op_tabro", "op_constant"]}
+COL = {f: i for i, (f, _) in enumerate(MAT_COLS)}
+
+
+class ElementsButton(W.QPushButton):
+    def __init__(self, elements):
+        super().__init__()
+        self.elements: list[Element] = copy.deepcopy(elements)
+        self.refresh()
+
+    def refresh(self):
+        m = Material(elements=self.elements)
+        self.setText((m.formula() + " …") if self.elements else "single element …")
+
+
+class MaterialTab(W.QWidget):
+    changed = QtCore.pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        v = W.QVBoxLayout(self)
+        top = W.QHBoxLayout()
+        self.lib = W.QComboBox()
+        self.lib.setMinimumWidth(200)
+        b_lib = W.QPushButton("Add from library")
+        b_new = W.QPushButton("Empty material")
+        b_save = W.QPushButton("Save selected to library")
+        b_dlib = W.QPushButton("Delete from library")
+        b_del = W.QPushButton("Remove")
+        for w in (self.lib, b_lib, b_new):
+            top.addWidget(w)
+        top.addStretch()
+        for w in (b_save, b_dlib, b_del):
+            top.addWidget(w)
+        v.addLayout(top)
+        self.table = W.QTableWidget(0, len(MAT_COLS))
+        self.table.setHorizontalHeaderLabels([c[1] for c in MAT_COLS])
+        self.table.horizontalHeader().setSectionResizeMode(W.QHeaderView.ResizeMode.ResizeToContents)
+        v.addWidget(self.table)
+        bg = W.QHBoxLayout()
+        bg.addWidget(W.QLabel("Background material (fills everything outside the regions):"))
+        self.bg = W.QComboBox()
+        bg.addWidget(self.bg)
+        bg.addStretch()
+        v.addLayout(bg)
+        hint = W.QLabel(
+            "The name becomes the FLASH species name (max. 4 characters, lowercase). "
+            "Use “Composition” to build a material from several elements; A and Z are then "
+            "computed and greyed out. Library entries marked ★ are your own, stored in "
+            f"{library.USER_FILE}.")
+        hint.setWordWrap(True)
+        v.addWidget(hint)
+        b_lib.clicked.connect(self._add_from_lib)
+        b_new.clicked.connect(lambda: self.add(Material(name=self._free_name("m"), label="New")))
+        b_save.clicked.connect(self._save_to_lib)
+        b_dlib.clicked.connect(self._delete_from_lib)
+        b_del.clicked.connect(self.remove)
+        self.table.itemChanged.connect(lambda *_: self._emit())
+        self.bg.currentIndexChanged.connect(lambda *_: self.changed.emit())
+        self._loading = False
+        self._reload_lib()
+
+    # library ----------------------------------------------------------
+    def _reload_lib(self, select: str | None = None):
+        self._lib = library.all_entries()
+        self.lib.clear()
+        self.lib.addItems(self._lib.keys())
+        if select:
+            self.lib.setCurrentText(select)
+
+    def _add_from_lib(self):
+        key = self.lib.currentText()
+        if key in self._lib:
+            self.add(copy.deepcopy(self._lib[key]))
+
+    def _selected_row(self) -> int:
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        if rows:
+            return rows[0]
+        return self.table.currentRow()
+
+    def _save_to_lib(self):
+        r = self._selected_row()
+        if r < 0:
+            W.QMessageBox.information(self, "Library", "Select a material in the table first.")
+            return
+        m = self._material(r)
+        key, ok = W.QInputDialog.getText(self, "Save to library", "Library entry name:",
+                                         text=m.label or m.name)
+        if not ok or not key.strip():
+            return
+        key = key.strip()
+        user = library.load_user()
+        if key in user and W.QMessageBox.question(
+                self, "Library", f"'{key}' exists. Overwrite?") != W.QMessageBox.StandardButton.Yes:
+            return
+        user[key] = m
+        library.save_user(user)
+        self._reload_lib("★ " + key)
+
+    def _delete_from_lib(self):
+        key = self.lib.currentText()
+        if not key.startswith("★ "):
+            W.QMessageBox.information(self, "Library",
+                                      "Only your own entries (marked ★) can be deleted.")
+            return
+        user = library.load_user()
+        user.pop(key[2:], None)
+        library.save_user(user)
+        self._reload_lib()
+
+    # table ------------------------------------------------------------
+    def _emit(self):
+        if not self._loading:
+            self._refresh_bg()
+            self._sync_AZ()
+            self.changed.emit()
+
+    def names(self) -> list[str]:
+        out = []
+        for r in range(self.table.rowCount()):
+            it = self.table.item(r, 0)
+            out.append(it.text().strip() if it else "")
+        return out
+
+    def _free_name(self, base):
+        n, i = base, 1
+        while n in self.names():
+            n = f"{base[:3]}{i}"
+            i += 1
+        return n
+
+    def add(self, m: Material):
+        if m.name in self.names():
+            m.name = self._free_name(m.name)
+        self._loading = True
+        r = self.table.rowCount()
+        self.table.insertRow(r)
+        for c, (f, _) in enumerate(MAT_COLS):
+            val = getattr(m, f)
+            if f == "elements":
+                b = ElementsButton(val)
+                b.clicked.connect(lambda _=False, b=b: self._edit_elements(b))
+                self.table.setCellWidget(r, c, b)
+            elif f == "use_opacity":
+                cb = W.QCheckBox()
+                cb.setChecked(bool(val))
+                cb.stateChanged.connect(lambda *_: self._emit())
+                self.table.setCellWidget(r, c, cb)
+            elif f in COMBO_FIELDS:
+                cb = W.QComboBox()
+                cb.setEditable(f not in ("eos_type",))
+                cb.addItems(COMBO_FIELDS[f])
+                cb.setCurrentText(str(val))
+                cb.currentTextChanged.connect(lambda *_: self._emit())
+                self.table.setCellWidget(r, c, cb)
+            else:
+                self.table.setItem(r, c, W.QTableWidgetItem(
+                    ffmt(val) if f in FLOAT_FIELDS else str(val)))
+        self._loading = False
+        self._emit()
+
+    def _edit_elements(self, btn: ElementsButton):
+        row = next((r for r in range(self.table.rowCount())
+                    if self.table.cellWidget(r, COL["elements"]) is btn), -1)
+        name = self.table.item(row, 0).text() if row >= 0 else ""
+        dlg = ElementsDialog(self, btn.elements, name)
+        if dlg.exec():
+            btn.elements = dlg.elements()
+            btn.refresh()
+            self._emit()
+
+    def _sync_AZ(self):
+        """Computed A/Z for compound materials, read-only cells."""
+        self._loading = True
+        for r in range(self.table.rowCount()):
+            btn = self.table.cellWidget(r, COL["elements"])
+            for f in ("A", "Z"):
+                it = self.table.item(r, COL[f])
+                if it is None:
+                    continue
+                if btn.elements:
+                    m = Material(elements=btn.elements)
+                    m.update_from_elements()
+                    it.setText(ffmt(round(getattr(m, f), 10)))
+                    it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    it.setBackground(QtGui.QBrush(QtGui.QColor(128, 128, 128, 70)))
+                else:
+                    it.setFlags(it.flags() | Qt.ItemFlag.ItemIsEditable)
+                    it.setBackground(QtGui.QBrush())
+        self._loading = False
+
+    def remove(self):
+        rows = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
+        if not rows and self.table.currentRow() >= 0:
+            rows = [self.table.currentRow()]
+        for r in rows:
+            self.table.removeRow(r)
+        self._emit()
+
+    def _refresh_bg(self):
+        cur = self.bg.currentText()
+        self.bg.blockSignals(True)
+        self.bg.clear()
+        self.bg.addItems(self.names())
+        if cur in self.names():
+            self.bg.setCurrentText(cur)
+        self.bg.blockSignals(False)
+
+    def load(self, p: Project):
+        self.table.setRowCount(0)
+        for m in p.materials:
+            self.add(copy.deepcopy(m))
+        self._refresh_bg()
+        self.bg.setCurrentText(p.background)
+
+    def _material(self, r: int) -> Material:
+        m = Material()
+        for c, (f, _) in enumerate(MAT_COLS):
+            w = self.table.cellWidget(r, c)
+            if isinstance(w, ElementsButton):
+                m.elements = copy.deepcopy(w.elements)
+            elif isinstance(w, W.QCheckBox):
+                setattr(m, f, w.isChecked())
+            elif isinstance(w, W.QComboBox):
+                setattr(m, f, w.currentText())
+            else:
+                t = (self.table.item(r, c).text() if self.table.item(r, c) else "").strip()
+                if f in FLOAT_FIELDS:
+                    try:
+                        setattr(m, f, float(t.replace(",", ".")) if t else None)
+                    except ValueError:
+                        setattr(m, f, None)
+                    if f not in ("Zmin", "gamma") and getattr(m, f) is None:
+                        setattr(m, f, 0.0)
+                else:
+                    setattr(m, f, t)
+        m.update_from_elements()
+        return m
+
+    def store(self, p: Project):
+        p.materials = [self._material(r) for r in range(self.table.rowCount())]
+        p.background = self.bg.currentText()
+
+
+# ----------------------------------------------------------------- region tab
+REG_COLS = [("material", "Material"), ("shape", "Shape"), ("xmin", "xmin"), ("xmax", "xmax"),
+            ("ymin", "ymin"), ("ymax", "ymax"), ("x0", "x0"), ("y0", "y0"),
+            ("radius", "Radius"), ("comment", "Comment")]
+
+
+class RegionTab(W.QWidget):
+    changed = QtCore.pyqtSignal()
+
+    def __init__(self, material_names):
+        super().__init__()
+        self.material_names = material_names
+        self.ndim = 2
+        v = W.QVBoxLayout(self)
+        top = W.QHBoxLayout()
+        for txt, fn in (("Layer", lambda: self.add(Region(shape="layer"))),
+                        ("Rectangle", lambda: self.add(Region(shape="rect"))),
+                        ("Circle/sphere", lambda: self.add(Region(shape="circle")))):
+            b = W.QPushButton("+ " + txt)
+            b.clicked.connect(fn)
+            top.addWidget(b)
+        top.addStretch()
+        for txt, d in (("▲", -1), ("▼", 1)):
+            b = W.QPushButton(txt)
+            b.setMaximumWidth(40)
+            b.clicked.connect(lambda _=False, d=d: self.move(d))
+            top.addWidget(b)
+        b_del = W.QPushButton("Remove")
+        b_del.clicked.connect(self.remove)
+        top.addWidget(b_del)
+        v.addLayout(top)
+        self.table = W.QTableWidget(0, len(REG_COLS))
+        self.table.setHorizontalHeaderLabels([c[1] for c in REG_COLS])
+        self.table.horizontalHeader().setSectionResizeMode(W.QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setSelectionBehavior(W.QAbstractItemView.SelectionBehavior.SelectRows)
+        v.addWidget(self.table)
+        hint = W.QLabel(
+            "All lengths in cm. Regions are laid onto the background material from top to "
+            "bottom; later ones overwrite earlier ones. Layer: 1D from xmin to xmax, 2D from ymin "
+            "to ymax across the full width. A circle in cylindrical r-z geometry with x0 = 0 is a "
+            "sphere. Greyed-out fields are not used by the shape.")
+        hint.setWordWrap(True)
+        v.addWidget(hint)
+        self.table.itemChanged.connect(lambda *_: self._emit())
+        self._loading = False
+
+    def _emit(self):
+        if not self._loading:
+            self._grey()
+            self.changed.emit()
+
+    def _combo(self, items, cur):
+        cb = W.QComboBox()
+        cb.addItems(items)
+        if cur not in items:
+            cb.addItem(cur)
+        cb.setCurrentText(cur)
+        cb.currentTextChanged.connect(lambda *_: self._emit())
+        return cb
+
+    def add(self, reg: Region, row=None):
+        self._loading = True
+        names = self.material_names()
+        if reg.material not in names and names:
+            reg.material = names[-1]
+        r = self.table.rowCount() if row is None else row
+        self.table.insertRow(r)
+        for c, (f, _) in enumerate(REG_COLS):
+            val = getattr(reg, f)
+            if f == "material":
+                self.table.setCellWidget(r, c, self._combo(names, val))
+            elif f == "shape":
+                self.table.setCellWidget(r, c, self._combo(SHAPES[self.ndim], val))
+            else:
+                self.table.setItem(r, c, W.QTableWidgetItem(
+                    val if f == "comment" else ffmt(val)))
+        self._loading = False
+        self._emit()
+
+    def _row(self, r) -> Region:
+        reg = Region()
+        for c, (f, _) in enumerate(REG_COLS):
+            w = self.table.cellWidget(r, c)
+            if isinstance(w, W.QComboBox):
+                setattr(reg, f, w.currentText())
+            else:
+                t = self.table.item(r, c).text() if self.table.item(r, c) else ""
+                if f == "comment":
+                    reg.comment = t
+                else:
+                    try:
+                        setattr(reg, f, float(t.replace(",", ".")))
+                    except ValueError:
+                        setattr(reg, f, 0.0)
+        return reg
+
+    def regions(self) -> list[Region]:
+        return [self._row(r) for r in range(self.table.rowCount())]
+
+    def _grey(self):
+        self._loading = True
+        for r in range(self.table.rowCount()):
+            reg = self._row(r)
+            try:
+                need = set(reg.params(self.ndim))
+            except ValueError:
+                need = set()
+            for c, (f, _) in enumerate(REG_COLS):
+                it = self.table.item(r, c)
+                if it is None or f == "comment":
+                    continue
+                it.setBackground(QtGui.QBrush() if f in need
+                                 else QtGui.QBrush(QtGui.QColor(128, 128, 128, 70)))
+        self._loading = False
+
+    def move(self, d):
+        r = self.table.currentRow()
+        if r < 0 or not 0 <= r + d < self.table.rowCount():
+            return
+        regs = self.regions()
+        regs[r], regs[r + d] = regs[r + d], regs[r]
+        self.set_regions(regs)
+        self.table.selectRow(r + d)
+
+    def remove(self):
+        r = self.table.currentRow()
+        if r >= 0:
+            self.table.removeRow(r)
+            self._emit()
+
+    def set_regions(self, regs):
+        self._loading = True
+        self.table.setRowCount(0)
+        self._loading = False
+        for reg in regs:
+            self.add(copy.deepcopy(reg))
+        self._emit()
+
+    def refresh_materials(self):
+        """Update material combo boxes after materials changed."""
+        names = self.material_names()
+        self._loading = True
+        for r in range(self.table.rowCount()):
+            cb = self.table.cellWidget(r, 0)
+            cur = cb.currentText()
+            cb.blockSignals(True)
+            cb.clear()
+            cb.addItems(names)
+            if cur in names:
+                cb.setCurrentText(cur)
+            cb.blockSignals(False)
+        self._loading = False
+
+    def set_ndim(self, nd):
+        if nd == self.ndim:
+            return
+        self.ndim = nd
+        regs = self.regions()
+        for reg in regs:
+            if reg.shape not in SHAPES[nd]:
+                reg.shape = "layer"
+        self.set_regions(regs)
+
+
+# ----------------------------------------------------------------- laser tab
+class LaserTab(W.QWidget):
+    changed = QtCore.pyqtSignal()
+
+    def __init__(self, mesh_getter):
+        super().__init__()
+        self.mesh_getter = mesh_getter      # returns current Mesh (for lens placement)
+        self.pulses: list[Pulse] = []
+        self.beams: list[Beam] = []
+        self._ip = self._ib = -1
+        self._busy = False
+        v = W.QVBoxLayout(self)
+        top = W.QFormLayout()
+        self.enabled = W.QCheckBox("Laser (energy deposition) on")
+        self.l3d = W.QCheckBox("3D-in-2D ray tracing")
+        self.wedge = FloatEdit()
+        self.maxrays = W.QSpinBox()
+        self.maxrays.setRange(1, 10_000_000)
+        top.addRow(self.enabled)
+        top.addRow(self.l3d)
+        top.addRow("3D-in-2D wedge angle [deg]", self.wedge)
+        top.addRow("ed_maxRayCount", self.maxrays)
+        v.addLayout(top)
+
+        split = W.QHBoxLayout()
+        # ---- pulses
+        pbox = W.QGroupBox("Pulses (piecewise linear in time)")
+        pl = W.QVBoxLayout(pbox)
+        prow = W.QHBoxLayout()
+        self.psel = W.QComboBox()
+        bp_add, bp_del = W.QPushButton("+ Pulse"), W.QPushButton("− Pulse")
+        prow.addWidget(self.psel)
+        prow.addWidget(bp_add)
+        prow.addWidget(bp_del)
+        pl.addLayout(prow)
+        mrow = W.QHBoxLayout()
+        mrow.addWidget(W.QLabel("Values are:"))
+        self.pmode = W.QComboBox()
+        self.pmode.addItems(["Power [W]", "Peak intensity I0 [W/cm²]"])
+        mrow.addWidget(self.pmode)
+        mrow.addStretch()
+        pl.addLayout(mrow)
+        self.ptab = W.QTableWidget(0, 2)
+        self.ptab.horizontalHeader().setSectionResizeMode(W.QHeaderView.ResizeMode.Stretch)
+        pl.addWidget(self.ptab)
+        srow = W.QHBoxLayout()
+        bs_add, bs_del = W.QPushButton("+ Point"), W.QPushButton("− Point")
+        srow.addWidget(bs_add)
+        srow.addWidget(bs_del)
+        pl.addLayout(srow)
+        self.pinfo = W.QLabel()
+        self.pinfo.setWordWrap(True)
+        pl.addWidget(self.pinfo)
+        split.addWidget(pbox, 1)
+
+        # ---- beams
+        bbox = W.QGroupBox("Beams")
+        bl = W.QVBoxLayout(bbox)
+        brow = W.QHBoxLayout()
+        self.bsel = W.QComboBox()
+        bb_add, bb_del = W.QPushButton("+ Beam"), W.QPushButton("− Beam")
+        brow.addWidget(self.bsel)
+        brow.addWidget(bb_add)
+        brow.addWidget(bb_del)
+        bl.addLayout(brow)
+        bf = W.QFormLayout()
+        self.f_pulse = W.QSpinBox()
+        self.f_pulse.setRange(1, 99)
+        self.f_wl = FloatEdit()
+        self.f_place = W.QComboBox()
+        self.f_place.addItems(["Target + angle", "Manual (lens and target)"])
+        self.f_tx, self.f_ty, self.f_angle = FloatEdit(), FloatEdit(), FloatEdit()
+        self.f_dist = FloatEdit(optional=True)
+        self.f_dist.setPlaceholderText("auto")
+        self.f_lens = W.QLineEdit()
+        self.f_target = W.QLineEdit()
+        self.f_lensinfo = W.QLabel()
+        self.f_lensinfo.setWordWrap(True)
+        self.f_lsemi, self.f_tsemi_a, self.f_tsemi_b = FloatEdit(), FloatEdit(), FloatEdit()
+        self.f_cross = W.QComboBox()
+        self.f_cross.setEditable(True)
+        self.f_cross.addItems(["gaussian2D", "gaussian1D", "uniform"])
+        self.f_gexp = FloatEdit()
+        self.f_spot = W.QComboBox()
+        self.f_spot.addItems(["Gaussian radius (1/e)", "FWHM"])
+        self.f_fwhm = FloatEdit()
+        self.f_ra, self.f_rb = FloatEdit(), FloatEdit()
+        self.f_spotinfo = W.QLabel()
+        self.f_spotinfo.setWordWrap(True)
+        self.f_nrays = W.QSpinBox()
+        self.f_nrays.setRange(1, 10_000_000)
+        self.f_grid = W.QComboBox()
+        self.f_grid.setEditable(True)
+        self.f_grid.addItems(["radial2D", "regular1D", "regular2D", "square2D", "delta2D"])
+        self.f_tics = W.QSpinBox()
+        self.f_tics.setRange(1, 100000)
+
+        self.rows_angle = [("Target x [cm]", self.f_tx), ("Target y (z in r-z) [cm]", self.f_ty),
+                           ("Angle [deg]", self.f_angle), ("Lens distance [cm]", self.f_dist)]
+        self.rows_manual = [("Lens X, Y, Z [cm]", self.f_lens), ("Target X, Y, Z [cm]", self.f_target)]
+        for lab, w in [("Pulse number", self.f_pulse), ("Wavelength [µm]", self.f_wl),
+                       ("Placement", self.f_place), *self.rows_angle, *self.rows_manual,
+                       ("", self.f_lensinfo),
+                       ("Lens semi-axis [cm]", self.f_lsemi),
+                       ("Target semi-axis major [cm]", self.f_tsemi_a),
+                       ("Target semi-axis minor [cm]", self.f_tsemi_b),
+                       ("Cross section", self.f_cross), ("Super-Gaussian exponent γ", self.f_gexp),
+                       ("Spot size given as", self.f_spot), ("FWHM [cm]", self.f_fwhm),
+                       ("Gaussian radius major [cm]", self.f_ra),
+                       ("Gaussian radius minor [cm]", self.f_rb), ("", self.f_spotinfo),
+                       ("Number of rays", self.f_nrays), ("Grid type", self.f_grid),
+                       ("Radial tics", self.f_tics)]:
+            bf.addRow(lab, w)
+        self.bform = bf
+        bl.addLayout(bf)
+        note = W.QLabel(
+            "Angle: 0° = beam travels along +y (in r-z: along the axis, upwards), 90° = along −x, "
+            "180° = along −y; positive angles put the lens on the +x side. In 1D: 0° = along +x, "
+            "180° = along −x. With an empty lens distance the lens is placed just outside the "
+            "domain. Manual coordinates are FLASH ray-trace coordinates (in r-z: X = r, Z = z).")
+        note.setWordWrap(True)
+        bl.addWidget(note)
+        split.addWidget(bbox, 1)
+        v.addLayout(split)
+
+        self.psel.currentIndexChanged.connect(self._show_pulse)
+        self.bsel.currentIndexChanged.connect(self._show_beam)
+        bp_add.clicked.connect(self._add_pulse)
+        bp_del.clicked.connect(self._del_pulse)
+        bs_add.clicked.connect(lambda: (self.ptab.insertRow(self.ptab.rowCount()), self._store_pulse()))
+        bs_del.clicked.connect(self._del_point)
+        bb_add.clicked.connect(self._add_beam)
+        bb_del.clicked.connect(self._del_beam)
+        self.ptab.itemChanged.connect(lambda *_: self._store_pulse())
+        self.pmode.currentIndexChanged.connect(lambda *_: self._store_pulse())
+        for w in (self.f_wl, self.f_tx, self.f_ty, self.f_angle, self.f_dist, self.f_lens,
+                  self.f_target, self.f_lsemi, self.f_tsemi_a, self.f_tsemi_b, self.f_gexp,
+                  self.f_fwhm, self.f_ra, self.f_rb):
+            w.editingFinished.connect(self._store_beam)
+        for w in (self.f_place, self.f_cross, self.f_spot, self.f_grid):
+            w.currentIndexChanged.connect(lambda *_: self._store_beam())
+        self.f_cross.currentTextChanged.connect(lambda *_: self._store_beam())
+        for w in (self.f_pulse, self.f_nrays, self.f_tics):
+            w.valueChanged.connect(lambda *_: self._store_beam())
+        self.enabled.stateChanged.connect(lambda *_: self.changed.emit())
+        self.l3d.stateChanged.connect(lambda *_: self.changed.emit())
+        self.wedge.editingFinished.connect(self.changed)
+        self.maxrays.valueChanged.connect(lambda *_: self.changed.emit())
+
+    # helpers ----------------------------------------------------------
+    def _set_row_visible(self, widget, visible):
+        lab = self.bform.labelForField(widget)
+        widget.setVisible(visible)
+        if lab is not None:
+            lab.setVisible(visible)
+
+    def _fill_sel(self, combo, n, prefix, cur):
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItems([f"{prefix} {i}" for i in range(1, n + 1)])
+        combo.setCurrentIndex(min(max(cur, 0), n - 1) if n else -1)
+        combo.blockSignals(False)
+
+    def _project_view(self) -> Project:
+        p = Project()
+        p.mesh = self.mesh_getter()
+        p.laser.pulses = self.pulses
+        p.laser.beams = self.beams
+        return p
+
+    def update_info(self):
+        """Refresh computed values (lens position, spot, intensity <-> power)."""
+        p = self._project_view()
+        if 0 <= self._ib < len(self.beams):
+            b = self.beams[self._ib]
+            try:
+                g = resolve_beam(b, p.mesh)
+                lx, ly = g.lens2d
+                self.f_lensinfo.setText(
+                    f"→ lens at ({lx:.4g}, {ly:.4g}) cm in the grid plane, "
+                    f"{g.distance:.4g} cm from the target; FLASH lens = "
+                    f"({', '.join(f'{c:.4g}' for c in g.lens3)})")
+            except Exception as e:  # noqa: BLE001
+                self.f_lensinfo.setText(f"→ {e}")
+            rx, _ = b.radii()
+            fw = fwhm_from_radius(rx, b.gaussian_exponent) if b.gaussian_exponent > 0 else 0
+            txt = (f"→ R = {rx:.4g} cm, FWHM = {fw:.4g} cm, effective area = {b.area():.4g} cm²"
+                   if b.gaussian_exponent > 0 else "")
+            if b.target_semi_axis_major < rx:
+                txt += ("<br><span style='color:#c60'>Target semi-axis is smaller than R: "
+                        "FLASH only launches rays inside the target semi-axis, the beam is clipped."
+                        "</span>")
+            self.f_spotinfo.setText(txt)
+        if 0 <= self._ip < len(self.pulses):
+            pu = self.pulses[self._ip]
+            beams = p.beams_of_pulse(self._ip + 1)
+            if not beams:
+                self.pinfo.setText("No beam uses this pulse.")
+            else:
+                area = beams[0].area()
+                peak = max(pu.powers) if pu.powers else 0.0
+                if pu.mode == "intensity":
+                    self.pinfo.setText(f"Spot area {area:.4g} cm² → peak power {peak * area:.4g} W "
+                                       "(written to flash.par as power).")
+                else:
+                    self.pinfo.setText(f"Spot area {area:.4g} cm² → peak intensity "
+                                       f"{peak / area if area else 0:.4g} W/cm².")
+
+    # pulses -----------------------------------------------------------
+    def _show_pulse(self):
+        self._ip = self.psel.currentIndex()
+        self._busy = True
+        self.ptab.setRowCount(0)
+        if 0 <= self._ip < len(self.pulses):
+            pu = self.pulses[self._ip]
+            self.pmode.setCurrentIndex(1 if pu.mode == "intensity" else 0)
+            self.ptab.setHorizontalHeaderLabels(
+                ["Time [s]", "I0 [W/cm²]" if pu.mode == "intensity" else "Power [W]"])
+            for t, pw in zip(pu.times, pu.powers):
+                r = self.ptab.rowCount()
+                self.ptab.insertRow(r)
+                self.ptab.setItem(r, 0, W.QTableWidgetItem(ffmt(t)))
+                self.ptab.setItem(r, 1, W.QTableWidgetItem(ffmt(pw)))
+        self._busy = False
+        self.update_info()
+
+    def _store_pulse(self):
+        if self._busy or not 0 <= self._ip < len(self.pulses):
+            return
+        ts, ps = [], []
+        for r in range(self.ptab.rowCount()):
+            a, b = self.ptab.item(r, 0), self.ptab.item(r, 1)
+            ts.append((floats(a.text()) or [0.0])[0] if a else 0.0)
+            ps.append((floats(b.text()) or [0.0])[0] if b else 0.0)
+        mode = "intensity" if self.pmode.currentIndex() == 1 else "power"
+        old = self.pulses[self._ip]
+        if mode != old.mode:
+            # convert the numbers so the physical pulse stays the same
+            p = self._project_view()
+            beams = p.beams_of_pulse(self._ip + 1)
+            if beams and beams[0].area() > 0:
+                a = beams[0].area()
+                ps = [x / a for x in ps] if mode == "intensity" else [x * a for x in ps]
+        self.pulses[self._ip] = Pulse(times=ts, powers=ps, mode=mode)
+        if mode != old.mode:
+            self._show_pulse()
+        self.update_info()
+        self.changed.emit()
+
+    def _add_pulse(self):
+        self.pulses.append(Pulse())
+        self._fill_sel(self.psel, len(self.pulses), "Pulse", len(self.pulses) - 1)
+        self._show_pulse()
+        self.changed.emit()
+
+    def _del_pulse(self):
+        if len(self.pulses) > 1 and 0 <= self._ip < len(self.pulses):
+            self.pulses.pop(self._ip)
+            self._fill_sel(self.psel, len(self.pulses), "Pulse", self._ip - 1)
+            self._show_pulse()
+            self.changed.emit()
+
+    def _del_point(self):
+        r = self.ptab.currentRow()
+        if r >= 0:
+            self.ptab.removeRow(r)
+            self._store_pulse()
+
+    # beams ------------------------------------------------------------
+    def _show_beam(self):
+        self._ib = self.bsel.currentIndex()
+        if not 0 <= self._ib < len(self.beams):
+            return
+        self._busy = True
+        b = self.beams[self._ib]
+        self.f_pulse.setValue(b.pulse)
+        self.f_wl.setValue(b.wavelength)
+        self.f_place.setCurrentIndex(0 if b.placement == "angle" else 1)
+        self.f_tx.setValue(b.target_x)
+        self.f_ty.setValue(b.target_y)
+        self.f_angle.setValue(b.angle)
+        self.f_dist.setValue(b.lens_distance)
+        self.f_lens.setText(", ".join(ffmt(x) for x in b.lens))
+        self.f_target.setText(", ".join(ffmt(x) for x in b.target))
+        self.f_lsemi.setValue(b.lens_semi_axis_major)
+        self.f_tsemi_a.setValue(b.target_semi_axis_major)
+        self.f_tsemi_b.setValue(b.target_semi_axis_minor)
+        self.f_cross.setCurrentText(b.cross_section)
+        self.f_gexp.setValue(b.gaussian_exponent)
+        self.f_spot.setCurrentIndex(1 if b.spot_by_fwhm else 0)
+        self.f_fwhm.setValue(b.fwhm)
+        self.f_ra.setValue(b.gaussian_radius_major)
+        self.f_rb.setValue(b.gaussian_radius_minor)
+        self.f_nrays.setValue(b.number_of_rays)
+        self.f_grid.setCurrentText(b.grid_type)
+        self.f_tics.setValue(b.grid_n_radial_tics)
+        self._busy = False
+        self._visibility()
+        self.update_info()
+
+    def _visibility(self):
+        angle = self.f_place.currentIndex() == 0
+        for _, w in self.rows_angle:
+            self._set_row_visible(w, angle)
+        for _, w in self.rows_manual:
+            self._set_row_visible(w, not angle)
+        fwhm = self.f_spot.currentIndex() == 1
+        self._set_row_visible(self.f_fwhm, fwhm)
+        self._set_row_visible(self.f_ra, not fwhm)
+        self._set_row_visible(self.f_rb, not fwhm)
+        nd = self.mesh_getter().ndim
+        self._set_row_visible(self.f_ty, angle and nd == 2)
+
+    def _store_beam(self):
+        if self._busy or not 0 <= self._ib < len(self.beams):
+            return
+        b = self.beams[self._ib]
+        was_fwhm = b.spot_by_fwhm
+        b.pulse = self.f_pulse.value()
+        b.wavelength = self.f_wl.value()
+        b.placement = "angle" if self.f_place.currentIndex() == 0 else "manual"
+        b.target_x, b.target_y, b.angle = self.f_tx.value(), self.f_ty.value(), self.f_angle.value()
+        b.lens_distance = self.f_dist.value()
+        b.lens = (floats(self.f_lens.text()) + [0.0, 0.0, 0.0])[:3]
+        b.target = (floats(self.f_target.text()) + [0.0, 0.0, 0.0])[:3]
+        b.lens_semi_axis_major = self.f_lsemi.value()
+        b.target_semi_axis_major = self.f_tsemi_a.value()
+        b.target_semi_axis_minor = self.f_tsemi_b.value()
+        b.cross_section = self.f_cross.currentText().strip()
+        b.gaussian_exponent = self.f_gexp.value()
+        b.spot_by_fwhm = self.f_spot.currentIndex() == 1
+        b.fwhm = self.f_fwhm.value()
+        b.gaussian_radius_major, b.gaussian_radius_minor = self.f_ra.value(), self.f_rb.value()
+        if b.spot_by_fwhm and not was_fwhm and b.gaussian_exponent > 0:
+            b.fwhm = fwhm_from_radius(b.gaussian_radius_major, b.gaussian_exponent)
+            self.f_fwhm.setValue(b.fwhm)
+        if not b.spot_by_fwhm and was_fwhm and b.gaussian_exponent > 0 and b.fwhm > 0:
+            r = radius_from_fwhm(b.fwhm, b.gaussian_exponent)
+            b.gaussian_radius_major = b.gaussian_radius_minor = r
+            self.f_ra.setValue(r)
+            self.f_rb.setValue(r)
+        b.number_of_rays = self.f_nrays.value()
+        b.grid_type = self.f_grid.currentText().strip()
+        b.grid_n_radial_tics = self.f_tics.value()
+        self._visibility()
+        self.update_info()
+        self.changed.emit()
+
+    def _add_beam(self):
+        self.beams.append(copy.deepcopy(self.beams[-1]) if self.beams else Beam())
+        self._fill_sel(self.bsel, len(self.beams), "Beam", len(self.beams) - 1)
+        self._show_beam()
+        self.changed.emit()
+
+    def _del_beam(self):
+        if len(self.beams) > 1 and 0 <= self._ib < len(self.beams):
+            self.beams.pop(self._ib)
+            self._fill_sel(self.bsel, len(self.beams), "Beam", self._ib - 1)
+            self._show_beam()
+            self.changed.emit()
+
+    def load(self, p: Project):
+        lz = p.laser
+        self.blockSignals(True)
+        self.enabled.setChecked(lz.enabled)
+        self.l3d.setChecked(lz.laser3Din2D)
+        self.wedge.setValue(lz.wedge_angle)
+        self.maxrays.setValue(lz.max_ray_count)
+        self.pulses = copy.deepcopy(lz.pulses)
+        self.beams = copy.deepcopy(lz.beams)
+        self._fill_sel(self.psel, len(self.pulses), "Pulse", 0)
+        self._fill_sel(self.bsel, len(self.beams), "Beam", 0)
+        self._ib = 0 if self.beams else -1
+        self._show_pulse()
+        self._show_beam()
+        self.blockSignals(False)
+
+    def store(self, p: Project):
+        lz = p.laser
+        lz.enabled = self.enabled.isChecked()
+        lz.laser3Din2D = self.l3d.isChecked()
+        lz.wedge_angle = self.wedge.value()
+        lz.max_ray_count = self.maxrays.value()
+        lz.pulses = copy.deepcopy(self.pulses)
+        lz.beams = copy.deepcopy(self.beams)
+
+
+# ----------------------------------------------------------------- physics tab
+class PhysicsTab(W.QWidget):
+    changed = QtCore.pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        f = W.QFormLayout(self)
+        self.three_t = W.QCheckBox("3T (separate electron, ion and radiation temperatures)")
+        self.rad = W.QCheckBox("Radiation transport (multigroup diffusion)")
+        self.bounds = W.QLineEdit()
+        self.rt_bc = W.QLineEdit()
+        self.cond = W.QCheckBox("Electron heat conduction")
+        self.flcoef = FloatEdit()
+        self.hx = W.QCheckBox("Electron-ion heat exchange")
+        self.tmax, self.cfl, self.dtinit, self.dtmin, self.dtmax = (FloatEdit() for _ in range(5))
+        f.addRow(self.three_t)
+        f.addRow(self.rad)
+        f.addRow("Group bounds [eV]", self.bounds)
+        f.addRow("Radiation boundaries xl xr yl yr", self.rt_bc)
+        f.addRow(self.cond)
+        f.addRow("Flux limiter coefficient", self.flcoef)
+        f.addRow(self.hx)
+        f.addRow("tmax [s]", self.tmax)
+        f.addRow("CFL", self.cfl)
+        f.addRow("dtinit [s]", self.dtinit)
+        f.addRow("dtmin [s]", self.dtmin)
+        f.addRow("dtmax [s]", self.dtmax)
+        for w in (self.three_t, self.rad, self.cond, self.hx):
+            w.stateChanged.connect(lambda *_: self.changed.emit())
+        for w in (self.bounds, self.rt_bc, self.flcoef, self.tmax, self.cfl, self.dtinit,
+                  self.dtmin, self.dtmax):
+            w.editingFinished.connect(self.changed)
+
+    def load(self, p: Project):
+        ph = p.physics
+        self.three_t.setChecked(ph.three_t)
+        self.rad.setChecked(ph.radiation)
+        self.bounds.setText(", ".join(ffmt(b) for b in ph.rt_group_bounds))
+        self.rt_bc.setText(" ".join(ph.rt_bc))
+        self.cond.setChecked(ph.conduction)
+        self.flcoef.setValue(ph.cond_fl_coef)
+        self.hx.setChecked(ph.heat_exchange)
+        for w, v in ((self.tmax, ph.tmax), (self.cfl, ph.cfl), (self.dtinit, ph.dtinit),
+                     (self.dtmin, ph.dtmin), (self.dtmax, ph.dtmax)):
+            w.setValue(v)
+
+    def store(self, p: Project):
+        ph = p.physics
+        ph.three_t = self.three_t.isChecked()
+        ph.radiation = self.rad.isChecked()
+        ph.rt_group_bounds = floats(self.bounds.text())
+        ph.rt_bc = words(self.rt_bc.text())
+        ph.conduction = self.cond.isChecked()
+        ph.cond_fl_coef = self.flcoef.value()
+        ph.heat_exchange = self.hx.isChecked()
+        ph.tmax, ph.cfl, ph.dtinit, ph.dtmin, ph.dtmax = (
+            w.value() for w in (self.tmax, self.cfl, self.dtinit, self.dtmin, self.dtmax))
+
+
+# ----------------------------------------------------------------- output tab
+class OutputTab(W.QWidget):
+    changed = QtCore.pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        f = W.QFormLayout(self)
+        self.basenm, self.log, self.comment, self.pvars = (W.QLineEdit() for _ in range(4))
+        self.pit, self.cit = FloatEdit(), FloatEdit()
+        self.pis, self.cis = W.QSpinBox(), W.QSpinBox()
+        for s in (self.pis, self.cis):
+            s.setRange(1, 10_000_000)
+        self.pmat = W.QCheckBox("Write one plot variable per material")
+        self.cluster = W.QLineEdit()
+        self.cluster.setPlaceholderText("e.g. /tmp/lwegert  (empty: tables next to Config)")
+        self.tables = W.QLineEdit()
+        self.tables.setPlaceholderText("optional: local folder with .cn4/.prp tables to copy")
+        btab = W.QPushButton("…")
+        btab.setMaximumWidth(40)
+        btab.clicked.connect(self._pick_tables)
+        trow = W.QHBoxLayout()
+        trow.addWidget(self.tables)
+        trow.addWidget(btab)
+        f.addRow("File prefix (basenm)", self.basenm)
+        f.addRow("Log file", self.log)
+        f.addRow("Run comment", self.comment)
+        f.addRow("Plot interval time [s]", self.pit)
+        f.addRow("Plot interval steps", self.pis)
+        f.addRow("Checkpoint interval time [s]", self.cit)
+        f.addRow("Checkpoint interval steps", self.cis)
+        f.addRow("Plot variables", self.pvars)
+        f.addRow(self.pmat)
+        f.addRow("Table folder on the cluster", self.cluster)
+        f.addRow("Local table folder", trow)
+        note = W.QLabel("With a table folder on the cluster, flash.par refers to every EOS/opacity "
+                        "table as <folder>/<file>, e.g. /tmp/lwegert/polycarbonate_7740.cn4, and "
+                        "Config gets no DATAFILES. Copy the tables there before the run.")
+        note.setWordWrap(True)
+        f.addRow(note)
+        for w in (self.cluster, self.tables, self.basenm, self.log, self.comment, self.pvars,
+                  self.pit, self.cit):
+            w.editingFinished.connect(self.changed)
+        for w in (self.pis, self.cis):
+            w.valueChanged.connect(lambda *_: self.changed.emit())
+        self.pmat.stateChanged.connect(lambda *_: self.changed.emit())
+
+    def _pick_tables(self):
+        d = W.QFileDialog.getExistingDirectory(self, "Folder with EOS/opacity tables")
+        if d:
+            self.tables.setText(d)
+            self.changed.emit()
+
+    def load(self, p: Project):
+        o = p.output
+        self.basenm.setText(o.basenm)
+        self.log.setText(o.log_file)
+        self.comment.setText(o.run_comment)
+        self.pit.setValue(o.plot_interval_time)
+        self.pis.setValue(o.plot_interval_step)
+        self.cit.setValue(o.checkpoint_interval_time)
+        self.cis.setValue(o.checkpoint_interval_step)
+        self.pvars.setText(", ".join(o.plot_vars))
+        self.pmat.setChecked(o.plot_materials)
+        self.tables.setText(o.tables_dir)
+        self.cluster.setText(o.cluster_table_dir)
+
+    def store(self, p: Project):
+        o = p.output
+        o.basenm, o.log_file, o.run_comment = self.basenm.text(), self.log.text(), self.comment.text()
+        o.plot_interval_time, o.plot_interval_step = self.pit.value(), self.pis.value()
+        o.checkpoint_interval_time, o.checkpoint_interval_step = self.cit.value(), self.cis.value()
+        o.plot_vars = words(self.pvars.text())
+        o.plot_materials = self.pmat.isChecked()
+        o.tables_dir = self.tables.text().strip()
+        o.cluster_table_dir = self.cluster.text().strip()
+
+
+# ----------------------------------------------------------------- files tab
+class FilesTab(W.QWidget):
+    def __init__(self):
+        super().__init__()
+        v = W.QVBoxLayout(self)
+        self.setup = W.QLineEdit()
+        self.setup.setReadOnly(True)
+        v.addWidget(W.QLabel("Setup line:"))
+        v.addWidget(self.setup)
+        self.tabs = W.QTabWidget()
+        self.edits = {}
+        mono = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont)
+        for n in ("Config", "flash.par", "Simulation_data.F90", "Simulation_init.F90",
+                  "Simulation_initBlock.F90"):
+            e = W.QPlainTextEdit()
+            e.setReadOnly(True)
+            e.setFont(mono)
+            self.edits[n] = e
+            self.tabs.addTab(e, n)
+        v.addWidget(self.tabs)
+
+    def show_project(self, p: Project, problems: list[str]):
+        if problems:
+            for e in self.edits.values():
+                e.setPlainText("Project not valid yet:\n  - " + "\n  - ".join(problems))
+            self.setup.setText("")
+            return
+        gens = {"Config": make_config, "flash.par": make_par, "Simulation_data.F90": make_data,
+                "Simulation_init.F90": make_init, "Simulation_initBlock.F90": make_initblock}
+        for n, fn in gens.items():
+            e = self.edits[n]
+            pos = e.verticalScrollBar().value()
+            e.setPlainText(fn(p))
+            e.verticalScrollBar().setValue(pos)
+        self.setup.setText(setup_command(p))
+
+
+# ----------------------------------------------------------------- main window
+class MainWindow(W.QMainWindow):
+    def __init__(self, project: Project | None = None, path: str | None = None):
+        super().__init__()
+        self.path = path
+        self.resize(1450, 900)
+        self.tabs = W.QTabWidget()
+        self.mesh = MeshTab()
+        self.mats = MaterialTab()
+        self.regs = RegionTab(self.mats.names)
+        self.laser = LaserTab(self._current_mesh)
+        self.phys = PhysicsTab()
+        self.out = OutputTab()
+        self.files = FilesTab()
+        for w, t in ((self.mesh, "Domain && mesh"), (self.mats, "Materials"),
+                     (self.regs, "Regions"), (self.laser, "Laser"),
+                     (self.phys, "Physics && time"), (self.out, "Output"),
+                     (self.files, "Files (preview)")):
+            sc = W.QScrollArea()
+            sc.setWidgetResizable(True)
+            sc.setWidget(w)
+            self.tabs.addTab(sc, t)
+        self.preview = Preview()
+        right = W.QWidget()
+        rv = W.QVBoxLayout(right)
+        rv.addWidget(W.QLabel("<b>Geometry preview</b>"))
+        rv.addWidget(self.preview, 1)
+        self.status = W.QLabel()
+        self.status.setWordWrap(True)
+        rv.addWidget(self.status)
+        gen = W.QPushButton("Generate files …")
+        gen.setMinimumHeight(36)
+        gen.clicked.connect(self.export)
+        rv.addWidget(gen)
+        split = W.QSplitter()
+        split.addWidget(self.tabs)
+        split.addWidget(right)
+        split.setSizes([980, 470])
+        self.setCentralWidget(split)
+        self._menu()
+
+        self._timer = QtCore.QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(250)
+        self._timer.timeout.connect(self.refresh)
+        for t in (self.mesh, self.regs, self.laser, self.phys, self.out):
+            t.changed.connect(self._timer.start)
+        self.mesh.changed.connect(self.laser.update_info)
+        self.mats.changed.connect(self._materials_changed)
+        self.mesh.ndim.currentIndexChanged.connect(
+            lambda *_: self.regs.set_ndim(int(self.mesh.ndim.currentText())))
+        self.load(project or self._default())
+
+    def _current_mesh(self):
+        p = Project()
+        self.mesh.store(p)
+        return p.mesh
+
+    @staticmethod
+    def _default() -> Project:
+        here = os.path.join(os.path.dirname(__file__), "..", "examples", "laserslab.yaml")
+        if os.path.exists(here):
+            return Project.load(here)
+        return Project(materials=[copy.deepcopy(library.BUILTIN["Helium (He, gas)"]),
+                                  copy.deepcopy(library.BUILTIN["Aluminium (Al)"])],
+                       background="he")
+
+    def _menu(self):
+        mb = self.menuBar().addMenu("&File")
+        for txt, sc, fn in (("New", "Ctrl+N", self.new), ("Open …", "Ctrl+O", self.open),
+                            ("Save", "Ctrl+S", self.save),
+                            ("Save as …", "Ctrl+Shift+S", self.save_as),
+                            ("Generate files …", "Ctrl+E", self.export),
+                            ("Quit", "Ctrl+Q", self.close)):
+            a = QtGui.QAction(txt, self)
+            a.setShortcut(sc)
+            a.triggered.connect(fn)
+            mb.addAction(a)
+
+    def _materials_changed(self):
+        self.regs.refresh_materials()
+        self._timer.start()
+
+    def load(self, p: Project):
+        self.mesh.load(p)
+        self.regs.ndim = p.mesh.ndim
+        self.mats.load(p)
+        self.regs.set_regions(p.regions)
+        self.laser.load(p)
+        self.phys.load(p)
+        self.out.load(p)
+        self._extra = dict(p.extra_par)
+        self.refresh()
+
+    def project(self) -> Project:
+        p = Project()
+        self.mesh.store(p)
+        self.mats.store(p)
+        p.regions = self.regs.regions()
+        self.laser.store(p)
+        self.phys.store(p)
+        self.out.store(p)
+        p.extra_par = dict(self._extra)
+        return p
+
+    def refresh(self):
+        p = self.project()
+        problems = p.validate()
+        self.preview.show_project(p)
+        self.files.show_project(p, problems)
+        self.laser.update_info()
+        if problems:
+            self.status.setText("<span style='color:#c00'>⚠ " + "<br>⚠ ".join(problems) + "</span>")
+        else:
+            self.status.setText("<span style='color:#080'>✓ Project is valid.</span>")
+        self.setWindowTitle(f"FLASH Interface – {p.sim_name}"
+                            + (f" [{os.path.basename(self.path)}]" if self.path else ""))
+
+    # file actions -----------------------------------------------------
+    def new(self):
+        self.path = None
+        self.load(self._default())
+
+    def open(self):
+        fn, _ = W.QFileDialog.getOpenFileName(self, "Open project", "", "Project (*.yaml *.yml)")
+        if fn:
+            try:
+                self.load(Project.load(fn))
+                self.path = fn
+            except Exception as e:  # noqa: BLE001
+                W.QMessageBox.critical(self, "Error", f"Could not load {fn}:\n{e}")
+
+    def save(self):
+        if not self.path:
+            return self.save_as()
+        self.project().save(self.path)
+        self.statusBar().showMessage(f"Saved: {self.path}", 4000)
+        self.refresh()
+
+    def save_as(self):
+        fn, _ = W.QFileDialog.getSaveFileName(self, "Save project", "project.yaml",
+                                              "Project (*.yaml)")
+        if fn:
+            self.path = fn
+            self.save()
+
+    def export(self):
+        p = self.project()
+        problems = p.validate()
+        if problems:
+            W.QMessageBox.warning(self, "Project not valid", "\n".join(problems))
+            return
+        base = W.QFileDialog.getExistingDirectory(
+            self, f"Choose target folder (a subfolder '{p.sim_name}' is created)")
+        if not base:
+            return
+        out = os.path.join(base, p.sim_name)
+        if os.path.exists(out) and os.listdir(out):
+            r = W.QMessageBox.question(self, "Folder exists",
+                                       f"{out} already exists. Overwrite the files?")
+            if r != W.QMessageBox.StandardButton.Yes:
+                return
+        files = generate(p, out)
+        p.save(os.path.join(out, "project.yaml"))
+        miss = files["_missing_tables"]
+        warn = (f"\n\nNote: these tables are still missing in the folder:\n{miss}" if miss else "")
+        W.QMessageBox.information(
+            self, "Done",
+            f"Files written to\n{out}\n\nNext step on the cluster:\n"
+            f"{setup_command(p)}\n\n(see README.txt in the folder){warn}")
+
+
+def main(argv=None) -> int:
+    argv = sys.argv if argv is None else argv
+    app = W.QApplication.instance() or W.QApplication(argv)
+    p, path = None, None
+    if len(argv) > 1 and argv[1].endswith((".yaml", ".yml")):
+        path = argv[1]
+        p = Project.load(path)
+    win = MainWindow(p, path)
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
