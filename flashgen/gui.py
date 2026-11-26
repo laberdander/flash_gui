@@ -17,7 +17,7 @@ except ImportError:  # pragma: no cover
     from PyQt5 import QtCore, QtGui, QtWidgets  # type: ignore
     from PyQt5.QtCore import Qt  # type: ignore
 
-from . import library
+from . import cluster, library
 from .elements import ELEMENTS, SYMBOLS, parse_formula
 from .generator import (generate, make_config, make_data, make_init, make_initblock,
                         make_par, setup_command)
@@ -1366,6 +1366,248 @@ class OutputTab(W.QWidget):
         o.cluster_table_dir = self.cluster.text().strip()
 
 
+# ----------------------------------------------------------------- cluster tab
+class _Worker(QtCore.QThread):
+    line = QtCore.pyqtSignal(str)
+    finished_with = QtCore.pyqtSignal(object)
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def run(self):
+        try:
+            res = self.fn(self.line.emit)
+        except Exception as e:  # noqa: BLE001
+            self.line.emit(f"ERROR: {e}")
+            res = None
+        self.finished_with.emit(res)
+
+
+class ClusterTab(W.QWidget):
+    """Build the setup on the cluster and submit the job (see flashgen/cluster.py)."""
+    changed = QtCore.pyqtSignal()
+
+    def __init__(self, project_getter):
+        super().__init__()
+        self.project_getter = project_getter
+        self.worker = None
+        self.last_job = ""
+        v = W.QVBoxLayout(self)
+        cols = W.QHBoxLayout()
+
+        con = W.QGroupBox("Connection and paths (personal, saved in ~/.flashgen/cluster.yaml)")
+        cf = W.QFormLayout(con)
+        self.s = {}
+
+        def add(key, label, ph=""):
+            w = W.QLineEdit()
+            w.setPlaceholderText(ph)
+            self.s[key] = w
+            cf.addRow(label, w)
+            w.editingFinished.connect(self._save_settings)
+
+        add("login_host", "Login host", "cluster login node")
+        add("jump_host", "Jump host", "optional, e.g. user@gateway")
+        add("user", "User name", "e.g. lwegert")
+        add("ssh_options", "Extra ssh options")
+        add("flash_dir", "FLASH directory", "~/FLASH4.8")
+        add("container_command", "Build container command",
+            "runs: <this> bash -lc '<setup && make>'; empty = no container")
+        add("run_base", "Run folder base", "/lustre/phx/<user>")
+        add("table_store", "Table store on cluster", "folder with the .cn4 tables")
+        add("run_image", "Run container image (.sif)")
+        add("bind_paths", "APPTAINER_BINDPATH")
+        add("mail", "Slurm mail address", "optional")
+        self.make_jobs = W.QSpinBox()
+        self.make_jobs.setRange(1, 256)
+        self.make_jobs.valueChanged.connect(lambda *_: self._save_settings())
+        cf.addRow("make -j", self.make_jobs)
+        note = W.QLabel("“USER” in a path is replaced by the user name. ssh uses your keys, agent "
+                        "and ~/.ssh/config; BatchMode=yes makes it fail instead of asking for a "
+                        "password, so set up key login (ssh-copy-id) for both hosts first.")
+        note.setWordWrap(True)
+        cf.addRow(note)
+        cols.addWidget(con, 3)
+
+        right = W.QVBoxLayout()
+        job = W.QGroupBox("Job (saved with the project)")
+        jf = W.QFormLayout(job)
+        self.j_ntasks, self.j_rpn = W.QSpinBox(), W.QSpinBox()
+        for sp in (self.j_ntasks, self.j_rpn):
+            sp.setRange(1, 100000)
+        self.j_mem, self.j_part, self.j_time, self.j_name = (W.QLineEdit() for _ in range(4))
+        self.j_name.setPlaceholderText("simulation name")
+        jf.addRow("MPI ranks (-c)", self.j_ntasks)
+        jf.addRow("Ranks per node (-r)", self.j_rpn)
+        jf.addRow("Memory per CPU (-m)", self.j_mem)
+        jf.addRow("Partition / queue (-q)", self.j_part)
+        jf.addRow("Wall time", self.j_time)
+        jf.addRow("Job name", self.j_name)
+        for w in (self.j_mem, self.j_part, self.j_time, self.j_name):
+            w.editingFinished.connect(self.changed)
+        for w in (self.j_ntasks, self.j_rpn):
+            w.valueChanged.connect(lambda *_: self.changed.emit())
+        right.addWidget(job)
+
+        stp = W.QGroupBox("Steps")
+        sl = W.QVBoxLayout(stp)
+        self.c_upload = W.QCheckBox("1  Upload setup to FLASH/source/Simulation/SimulationMain")
+        self.c_build = W.QCheckBox("2  Build in the container (setup + make)")
+        self.c_prepare = W.QCheckBox("3  Create run folder (flash4, flash.par, tables, job scripts)")
+        self.c_submit = W.QCheckBox("4  Submit with submit.sh")
+        for c in (self.c_upload, self.c_build, self.c_prepare, self.c_submit):
+            c.setChecked(True)
+            sl.addWidget(c)
+        rn = W.QHBoxLayout()
+        rn.addWidget(W.QLabel("Run folder name"))
+        self.run_name = W.QLineEdit()
+        self.run_name.setPlaceholderText("automatic: <simulation>_<date>_<time>")
+        rn.addWidget(self.run_name)
+        sl.addLayout(rn)
+        right.addWidget(stp)
+        cols.addLayout(right, 2)
+        v.addLayout(cols)
+
+        btns = W.QHBoxLayout()
+        self.b_test = W.QPushButton("Test connection")
+        self.b_script = W.QPushButton("Show commands")
+        self.b_run = W.QPushButton("Build && submit")
+        self.b_status = W.QPushButton("Job status")
+        self.b_run.setMinimumHeight(32)
+        for b in (self.b_test, self.b_script, self.b_status):
+            btns.addWidget(b)
+        btns.addStretch()
+        btns.addWidget(self.b_run)
+        v.addLayout(btns)
+        self.log = W.QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
+        self.log.setMinimumHeight(220)
+        v.addWidget(self.log, 1)
+        self.b_test.clicked.connect(self._test)
+        self.b_script.clicked.connect(self._show_script)
+        self.b_run.clicked.connect(self._run)
+        self.b_status.clicked.connect(self._status)
+        self._load_settings()
+
+    # settings ---------------------------------------------------------
+    def settings(self) -> "cluster.ClusterSettings":
+        cs = copy.deepcopy(self._base)     # keeps keys without a field, e.g. ssh_command
+        for k, w in self.s.items():
+            setattr(cs, k, w.text().strip())
+        cs.make_jobs = self.make_jobs.value()
+        return cs
+
+    def _load_settings(self):
+        cs = cluster.ClusterSettings.load()
+        self._base = cs
+        for k, w in self.s.items():
+            w.setText(str(getattr(cs, k)))
+        self.make_jobs.blockSignals(True)
+        self.make_jobs.setValue(cs.make_jobs)
+        self.make_jobs.blockSignals(False)
+
+    def _save_settings(self):
+        try:
+            self.settings().save()
+        except OSError as e:
+            self._log(f"Could not save settings: {e}")
+
+    def steps(self) -> "cluster.Steps":
+        return cluster.Steps(self.c_upload.isChecked(), self.c_build.isChecked(),
+                             self.c_prepare.isChecked(), self.c_submit.isChecked())
+
+    # project ----------------------------------------------------------
+    def load(self, p: Project):
+        j = p.job
+        self.j_ntasks.setValue(j.ntasks)
+        self.j_rpn.setValue(j.ranks_per_node)
+        self.j_mem.setText(j.mem_per_cpu)
+        self.j_part.setText(j.partition)
+        self.j_time.setText(j.time)
+        self.j_name.setText(j.job_name)
+
+    def store(self, p: Project):
+        j = p.job
+        j.ntasks, j.ranks_per_node = self.j_ntasks.value(), self.j_rpn.value()
+        j.mem_per_cpu, j.partition = self.j_mem.text().strip(), self.j_part.text().strip()
+        j.time, j.job_name = self.j_time.text().strip(), self.j_name.text().strip()
+
+    # actions ----------------------------------------------------------
+    def _log(self, text):
+        self.log.appendPlainText(text)
+        self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
+
+    def _busy(self, busy):
+        for b in (self.b_test, self.b_run, self.b_status):
+            b.setEnabled(not busy)
+
+    def _start(self, fn, done=None):
+        if self.worker is not None and self.worker.isRunning():
+            return
+        self._busy(True)
+        self.worker = _Worker(fn)
+        self.worker.line.connect(self._log)
+        self.worker.finished_with.connect(lambda res: (self._busy(False), done and done(res)))
+        self.worker.start()
+
+    def _run_name(self, p):
+        return self.run_name.text().strip() or cluster.default_run_name(p)
+
+    def _show_script(self):
+        p, cs = self.project_getter(), self.settings()
+        problems = p.validate() + cluster.check(p, cs)
+        self.log.clear()
+        for e in problems:
+            self._log("⚠ " + e)
+        self._log("# 1) generated files + job scripts are sent as tar.gz to "
+                  f"~/.flashgen_stage/{p.sim_name} with:")
+        self._log("#    " + " ".join(cluster.ssh_argv(cs, "tar xzf - ...")))
+        self._log("# 2) then this script runs on the login node via ssh ... bash -s:\n")
+        self._log(cluster.remote_script(p, cs, self.steps(), self._run_name(p)))
+
+    def _test(self):
+        cs = self.settings()
+        self.log.clear()
+        self._start(lambda log: cluster.test_connection(cs, log),
+                    lambda ok: self._log("✓ connection works" if ok else "✗ connection failed"))
+
+    def _run(self):
+        p, cs, st = self.project_getter(), self.settings(), self.steps()
+        problems = p.validate() + cluster.check(p, cs)
+        if problems:
+            W.QMessageBox.warning(self, "Cannot start", "\n".join(problems))
+            return
+        name = self._run_name(p)
+        if st.submit and W.QMessageBox.question(
+                self, "Submit job",
+                f"Build {p.sim_name} and submit {p.job.ntasks} ranks on '{p.job.partition}' "
+                f"for {p.job.time}?\nRun folder: {cs.expand(cs.run_base).rstrip('/')}/{name}"
+        ) != W.QMessageBox.StandardButton.Yes:
+            return
+        self.log.clear()
+
+        def done(res):
+            if not res:
+                return
+            if res.get("job_id"):
+                self.last_job = res["job_id"]
+                self._log(f"\n✓ submitted: job {res['job_id']} in {res['run_dir']}")
+            elif res.get("ok"):
+                self._log(f"\n✓ finished. Run folder: {res.get('run_dir')}")
+            else:
+                self._log("\n✗ stopped, see the log above.")
+
+        self._start(lambda log: cluster.run_workflow(p, cs, st, name, log), done)
+
+    def _status(self):
+        jid, ok = W.QInputDialog.getText(self, "Job status", "Job ID:", text=self.last_job)
+        if ok and jid.strip():
+            cs = self.settings()
+            self._start(lambda log: cluster.job_status(cs, jid.strip(), log))
+
+
 # ----------------------------------------------------------------- files tab
 class FilesTab(W.QWidget):
     def __init__(self):
@@ -1417,10 +1659,11 @@ class MainWindow(W.QMainWindow):
         self.phys = PhysicsTab()
         self.out = OutputTab()
         self.files = FilesTab()
+        self.cluster = ClusterTab(self.project)
         for w, t in ((self.mesh, "Domain && mesh"), (self.mats, "Materials"),
                      (self.regs, "Regions"), (self.laser, "Laser"),
                      (self.phys, "Physics && time"), (self.out, "Output"),
-                     (self.files, "Files (preview)")):
+                     (self.files, "Files (preview)"), (self.cluster, "Cluster")):
             sc = W.QScrollArea()
             sc.setWidgetResizable(True)
             sc.setWidget(w)
@@ -1448,7 +1691,7 @@ class MainWindow(W.QMainWindow):
         self._timer.setSingleShot(True)
         self._timer.setInterval(250)
         self._timer.timeout.connect(self.refresh)
-        for t in (self.mesh, self.regs, self.laser, self.phys, self.out):
+        for t in (self.mesh, self.regs, self.laser, self.phys, self.out, self.cluster):
             t.changed.connect(self._timer.start)
         self.mesh.changed.connect(self.laser.update_info)
         self.mats.changed.connect(self._materials_changed)
@@ -1494,6 +1737,7 @@ class MainWindow(W.QMainWindow):
         self.laser.load(p)
         self.phys.load(p)
         self.out.load(p)
+        self.cluster.load(p)
         self._extra = dict(p.extra_par)
         self.refresh()
 
@@ -1505,6 +1749,7 @@ class MainWindow(W.QMainWindow):
         self.laser.store(p)
         self.phys.store(p)
         self.out.store(p)
+        self.cluster.store(p)
         p.extra_par = dict(self._extra)
         return p
 

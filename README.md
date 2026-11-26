@@ -79,9 +79,51 @@ material or region needs a new `setup` + `make`.
 - Hydro, EOS and conduction details use the LaserSlab values. Other values go
   into `extra_par` in the project file.
 - Table names in the material library other than Al and He are placeholders.
-- Tested: the generated Fortran compiles with gfortran against stub interfaces.
+- Tested: the generated Fortran compiles with gfortran against stub interfaces;
+  the cluster workflow was tested against a simulated cluster (fake ssh, setup,
+  make and sbatch), not yet against the real one.
 
 ## Screenshots
 
 ![Laser tab](docs/screenshot_laser.png)
 ![Materials tab](docs/screenshot_materials.png)
+![Cluster tab](docs/screenshot_cluster.png)
+
+## Build and submit on the cluster ("Cluster" tab)
+
+The GUI can do the whole cluster part for you, over `ssh` (through a jump host if
+needed):
+
+1. **Upload** the generated setup to
+   `<FLASH>/source/Simulation/SimulationMain/<simulation>/`
+2. **Build** inside the build container: `./setup … -objdir=obj_<simulation>`
+   and `make`
+3. **Run folder**: create `<run base>/<simulation>_<date>_<time>/` on lustre with
+   `flash4`, `flash.par`, the EOS/opacity tables (from the table store on the
+   cluster, or from the local table folder) and the job scripts `submit.sh`,
+   `run-file.sh`, `execute.sh`, `flash-initialize.sh`, `flash-finalize.sh`
+4. **Submit** with `./submit.sh -c <ranks> -r <ranks per node> -m <mem> -q <queue>`
+
+Every step can be switched off. "Show commands" prints exactly what will run,
+"Job status" runs `squeue`/`sacct` for the job. Connection settings (hosts, user,
+FLASH directory, container command, paths) are personal and live in
+`~/.flashgen/cluster.yaml`; the job settings are saved with the project.
+
+Requirements: an OpenSSH client and key-based login to the jump host and the
+login node (`ssh-copy-id`), because ssh runs with `BatchMode=yes` and cannot ask
+for a password. The job copies the tables to `/tmp/$USER` on every node, so the
+Output tab's "Table folder on the cluster" must be `/tmp/<user>`.
+
+The build container command is run as `<command> bash -lc '<setup && make>'`.
+If you enter the container through a `~/.bashrc` alias (e.g. `pp-dask`), put
+the command the alias stands for here (`type pp-dask` on the cluster shows it),
+because aliases are not available in non-interactive ssh sessions.
+
+Without the GUI:
+
+```python
+from flashgen import Project
+from flashgen.cluster import ClusterSettings, Steps, run_workflow
+p = Project.load("examples/foam.yaml")
+run_workflow(p, ClusterSettings.load(), Steps(), "LaserFoam_test", print)
+```

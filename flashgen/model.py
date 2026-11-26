@@ -312,6 +312,17 @@ class Output:
 
 
 @dataclass
+class Job:
+    """Slurm settings for the run (used by the cluster workflow)."""
+    ntasks: int = 48              # total MPI ranks (submit.sh -c)
+    ranks_per_node: int = 24      # submit.sh -r
+    mem_per_cpu: str = "2G"       # submit.sh -m
+    partition: str = "debug"      # submit.sh -q
+    time: str = "0-00:10:00"      # sbatch --time
+    job_name: str = ""            # empty: simulation name
+
+
+@dataclass
 class Project:
     sim_name: str = "MyLaserSlab"
     mesh: Mesh = field(default_factory=Mesh)
@@ -321,6 +332,7 @@ class Project:
     laser: Laser = field(default_factory=Laser)
     physics: Physics = field(default_factory=Physics)
     output: Output = field(default_factory=Output)
+    job: Job = field(default_factory=Job)
     # raw "name = value" lines appended to flash.par (expert overrides)
     extra_par: dict[str, Any] = field(default_factory=dict)
 

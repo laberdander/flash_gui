@@ -180,4 +180,11 @@ output:
   plot_materials: true
   tables_dir: ''
   cluster_table_dir: /tmp/lwegert
+job:
+  ntasks: 48
+  ranks_per_node: 24
+  mem_per_cpu: 2G
+  partition: debug
+  time: 0-00:10:00
+  job_name: ''
 extra_par: {}
