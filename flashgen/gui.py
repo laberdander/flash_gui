@@ -440,7 +440,9 @@ COL = {f: i for i, (f, _) in enumerate(MAT_COLS)}
 TABLE_FIELDS = ("eos_table", "op_file")      # combo boxes listing the table folder(s)
 TABLE_EXT = tuple(sorted(set(TABLE_TYPE_BY_EXT) | {".ionmix", ".dat"}))   # includes .ses, .tops
 # columns shown only with "Show advanced columns" (types are detected from the file name)
-ADVANCED_FIELDS = ("Zmin", "eos_subtype", "op_filetype", "op_absorb", "op_emiss", "op_trans")
+# (empty Ti/Trad = same as Te)
+ADVANCED_FIELDS = ("tion", "trad", "Zmin", "eos_subtype", "op_filetype", "op_absorb", "op_emiss",
+                   "op_trans")
 SEPARATE_T_FIELDS = ("tion", "trad")
 OPTIONAL_FLOATS = ("Zmin", "gamma", "tion", "trad")     # empty cell = None
 NUM_ROLE = Qt.ItemDataRole.UserRole                      # full-precision value of a number cell
@@ -501,12 +503,10 @@ class MaterialTab(W.QWidget):
         self.auto.setChecked(True)
         v.addWidget(self.auto)
         opts = W.QHBoxLayout()
-        self.sep_t = W.QCheckBox("Set ion and radiation temperature separately (otherwise = Te)")
-        self.adv = W.QCheckBox("Show advanced columns (table types, Zmin, opacity kinds)")
+        self.adv = W.QCheckBox("Show advanced columns (Ti, Trad, table types, Zmin, opacity kinds)")
         self.adv.setToolTip("EOS and opacity table types are detected from the file extension: "
                             + ", ".join(f"{e} → {t}" for e, t in TABLE_TYPE_BY_EXT.items())
                             + ". Only files with other extensions need a type set by hand.")
-        opts.addWidget(self.sep_t)
         opts.addWidget(self.adv)
         opts.addStretch()
         v.addLayout(opts)
@@ -562,7 +562,6 @@ class MaterialTab(W.QWidget):
         b_dlib.clicked.connect(self._delete_from_lib)
         b_del.clicked.connect(self.remove)
         self.table.itemChanged.connect(self._item_changed)
-        self.sep_t.toggled.connect(lambda *_: (self._update_columns(), self._emit()))
         self.adv.toggled.connect(lambda *_: self._update_columns())
         self.bg.currentIndexChanged.connect(lambda *_: self._bg_changed())
         self.auto.toggled.connect(lambda *_: self._emit())
@@ -708,8 +707,6 @@ class MaterialTab(W.QWidget):
     def _update_columns(self):
         for f in ADVANCED_FIELDS:
             self.table.setColumnHidden(COL[f], not self.adv.isChecked())
-        for f in SEPARATE_T_FIELDS:
-            self.table.setColumnHidden(COL[f], not self.sep_t.isChecked())
 
     def _uses_sesame(self) -> bool:
         for r in range(self.table.rowCount()):
@@ -871,8 +868,6 @@ class MaterialTab(W.QWidget):
             else:
                 self.table.setItem(r, c, W.QTableWidgetItem(str(val)))
         self._detect_types(r)
-        if any(t is not None and t != m.tele for t in (m.tion, m.trad)):
-            self.sep_t.setChecked(True)
         self._loading = False
         self._emit()
 
@@ -927,8 +922,6 @@ class MaterialTab(W.QWidget):
     def load(self, p: Project):
         self._loading = True
         self.auto.setChecked(p.auto_names)
-        self.sep_t.setChecked(any(t is not None and t != m.tele
-                                  for m in p.materials for t in (m.tion, m.trad)))
         i = self.ses_mode.findData(p.physics.ses_neg_mode)
         self.ses_mode.setCurrentIndex(max(i, 0))
         self.ses_grid.setValue(int(p.physics.ses_grid_points))
@@ -955,8 +948,6 @@ class MaterialTab(W.QWidget):
                 setattr(m, f, w.currentText())
             elif f in FLOAT_FIELDS:
                 val = self._num_value(self.table.item(r, c))
-                if f in SEPARATE_T_FIELDS and not self.sep_t.isChecked():
-                    val = None
                 if val is None and f not in OPTIONAL_FLOATS:
                     val = 0.0
                 setattr(m, f, val)

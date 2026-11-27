@@ -45,11 +45,12 @@ Command line (no GUI):
   still type any name. The table type is detected from the extension:
   `.cn4`/`.imx` → `ionmix4`, `.cn6`/`.ionmix6` → `ionmix6`, `.prp` → `propaceos`,
   `.ses` → `sesame`, `.tops` → `tops`. Only other extensions need the type set
-  by hand ("Show advanced columns", which also shows Zmin and the opacity kinds).
+  by hand ("Show advanced columns", which also shows Ti, Trad, Zmin and the
+  opacity kinds).
 - **Numbers** are shown with two decimals (scientific for very small/large
   values); the full value is kept and shown when you hover the cell.
-- **Temperatures:** only Te is shown. Tick "Set ion and radiation temperature
-  separately" to enter Ti and Trad; an empty cell means "same as Te".
+- **Temperatures:** only Te is shown. Ti and Trad are advanced columns; an
+  empty cell means "same as Te".
 - **SESAME settings** (negative P/E mode, grid points) appear below the table
   as soon as a material uses a `.ses` file, see "SESAME EOS tables".
 - **Library:** built-in entries plus your own. "Save selected to library"
