@@ -1416,6 +1416,7 @@ class ClusterTab(W.QWidget):
         add("user", "User name", "e.g. lwegert")
         add("ssh_options", "Extra ssh options")
         add("flash_dir", "FLASH directory", "~/FLASH4.8")
+        add("build_library", "Build library", "/u/USER/WorkDirectory/flash_builds")
         add("sim_base", "Simulation folder",
             "optional, e.g. /u/USER/WorkDirectory/Simulations (linked into SimulationMain)")
         add("container_command", "Build container command",
@@ -1471,6 +1472,21 @@ class ClusterTab(W.QWidget):
         self.run_name = W.QLineEdit()
         self.run_name.setPlaceholderText("automatic: <simulation>_<date>_<time>")
         sl.addRow("Run folder name", self.run_name)
+        brow = W.QHBoxLayout()
+        self.build = W.QComboBox()
+        self.build.setMinimumContentsLength(28)
+        self.build.addItem("Build new (and save it to the library)", "")
+        self.build.currentIndexChanged.connect(self._build_changed)
+        self.b_builds = W.QPushButton("List builds")
+        self.b_builds.setToolTip("Read the build library on the cluster")
+        self.b_builds.clicked.connect(self._list_builds)
+        brow.addWidget(self.build, 1)
+        brow.addWidget(self.b_builds)
+        sl.addRow("flash4", brow)
+        self.build_info = W.QLabel("")
+        self.build_info.setWordWrap(True)
+        sl.addRow(self.build_info)
+        self._builds: dict = {}
         right.addWidget(stp)
         cols.addLayout(right, 2)
         v.addLayout(cols)
@@ -1564,6 +1580,7 @@ class ClusterTab(W.QWidget):
         self.j_part.setText(j.partition)
         self.j_time.setText(j.time)
         self.j_name.setText(j.job_name)
+        self._select_build(j.build)
         i = self.tables_loc.findData(j.tables_location)
         self.tables_loc.blockSignals(True)
         self.tables_loc.setCurrentIndex(max(i, 0))
@@ -1575,6 +1592,7 @@ class ClusterTab(W.QWidget):
         j.mem_per_cpu, j.partition = self.j_mem.text().strip(), self.j_part.text().strip()
         j.time, j.job_name = self.j_time.text().strip(), self.j_name.text().strip()
         j.tables_location = self.tables_loc.currentData() or "run_dir"
+        j.build = self.build.currentData() or ""
 
     # actions ----------------------------------------------------------
     def _log(self, text):
@@ -1582,7 +1600,7 @@ class ClusterTab(W.QWidget):
         self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
 
     def _busy(self, busy):
-        for b in (self.b_test, self.b_plan, self.b_one, self.b_next, self.b_all):
+        for b in (self.b_test, self.b_plan, self.b_one, self.b_next, self.b_all, self.b_builds):
             b.setEnabled(not busy)
         self.script.setReadOnly(busy)
 
@@ -1600,6 +1618,84 @@ class ClusterTab(W.QWidget):
 
     ICONS = {"": "○", "running": "✱", "ok": "✓", "failed": "✗", "skipped": "–"}
 
+    # build library ----------------------------------------------------
+    def _select_build(self, name: str):
+        self.build.blockSignals(True)
+        if name and self.build.findData(name) < 0:
+            self.build.addItem(name, name)
+        self.build.setCurrentIndex(max(self.build.findData(name), 0))
+        self.build.blockSignals(False)
+        self._show_compat()
+
+    def _build_changed(self, *_):
+        self._show_compat()
+        self.changed.emit()
+
+    def _cluster_project(self):
+        return cluster.for_cluster(self.project_getter(), self.settings())
+
+    def _compat(self, name: str) -> list[str] | None:
+        """Differences to a listed build, None if the build is not known (not listed)."""
+        e = self._builds.get(name)
+        if e is None:
+            return None
+        return cluster.compare_build(e, self._cluster_project())
+
+    def _show_compat(self):
+        try:
+            self._show_compat_()
+        except Exception as e:  # noqa: BLE001  (project not valid yet)
+            self.build_info.setText(f"(build check not possible yet: {e})")
+
+    def _show_compat_(self):
+        name = self.build.currentData() or ""
+        if not name:
+            q = self._cluster_project()
+            have = cluster.build_name(q) in self._builds
+            self.build_info.setText(
+                f"A new build is saved as {cluster.build_name(q)}."
+                + (" ✓ The library already has a build of exactly these sources; you can "
+                   "select it above to skip setup and make." if have else ""))
+            return
+        d = self._compat(name)
+        if d is None:
+            self.build_info.setText("Click “List builds” to check this build against the project.")
+        elif not d:
+            self.build_info.setText("<span style='color:#1a7f37'>✓ Compatible: same compiled "
+                                    "sources, only flash.par differs.</span>")
+        else:
+            self.build_info.setText("<span style='color:#c00'>⚠ Not compatible:<br>• "
+                                    + "<br>• ".join(d) + "</span>")
+
+    def _list_builds(self):
+        cs = self.settings()
+        if not cs.login_host.strip():
+            self._log("✗ Set the login host first.")
+            return
+        self._log(f"Reading the build library {cs.expand(cs.build_library)} …")
+
+        def done(builds):
+            if builds is None:
+                self._log("✗ Could not read the build library.")
+                return
+            self._builds = {b["name"]: b for b in builds}
+            q = self._cluster_project()
+            cur = self.build.currentData() or ""
+            self.build.blockSignals(True)
+            self.build.clear()
+            self.build.addItem("Build new (and save it to the library)", "")
+            for b in builds:
+                ok = not cluster.compare_build(b, q)
+                label = f"{'✓' if ok else '⚠'} {b['name']}  ({b.get('built', '?')})"
+                self.build.addItem(label, b["name"])
+            self.build.blockSignals(False)
+            self._select_build(cur)
+            n_ok = sum(not cluster.compare_build(b, q) for b in builds)
+            self._log(f"{len(builds)} builds in the library, {n_ok} compatible with this "
+                      "project (✓).")
+
+        self._start(lambda log: cluster.list_builds(cs, log), done)
+
     def _prepare(self) -> bool:
         """Build the step list from the current project and settings."""
         p, cs = self.project_getter(), self.settings()
@@ -1611,6 +1707,12 @@ class ClusterTab(W.QWidget):
         if not cs.container_command.strip():
             self._log("⚠ No build container command: setup + make run directly on the login "
                       "node. Click “Use GSI container (pp-dask)” to build in the container.")
+        if p.job.build:
+            d = self._compat(p.job.build)
+            if d is None:
+                self._log(f"⚠ Build {p.job.build} was not checked; click “List builds”.")
+            for e in d or []:
+                self._log(f"⚠ Build {p.job.build} does not fit: {e}")
         self._plan_p, self._plan_cs = p, cs
         self._plan_name = self._run_name(p)
         self._plan = cluster.plan(p, cs, self._plan_name)
@@ -1678,6 +1780,12 @@ class ClusterTab(W.QWidget):
             W.QMessageBox.warning(self, "Cannot start", "\n".join(problems))
             return
         p, cs = self._plan_p, self._plan_cs
+        bad = self._compat(p.job.build) if p.job.build else None
+        if bad and any(self._plan[i].key == "run_folder" for i in idx) and W.QMessageBox.question(
+                self, "Build does not fit",
+                f"Build {p.job.build} does not fit this project:\n• " + "\n• ".join(bad)
+                + "\n\nUse it anyway?") != W.QMessageBox.StandardButton.Yes:
+            return
         if any(self._plan[i].key == "submit" for i in idx) and W.QMessageBox.question(
                 self, "Submit job",
                 f"Submit {p.sim_name} with {p.job.ntasks} ranks on '{p.job.partition}' "
@@ -2111,6 +2219,7 @@ class MainWindow(W.QMainWindow):
         problems = p.validate()
         self.preview.show_project(p)
         self.files.show_project(p, problems)
+        self.cluster._show_compat()
         self.laser.update_info()
         if problems:
             self.status.setText("<span style='color:#c00'>⚠ " + "<br>⚠ ".join(problems) + "</span>")

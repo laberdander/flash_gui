@@ -137,6 +137,26 @@ Requirements: an OpenSSH client and key-based login to the jump host and the
 login node (see below), because ssh runs with `BatchMode=yes` and cannot ask
 for a password.
 
+### Build library (reuse flash4)
+
+Every build made by the GUI is saved to the **Build library** (default
+`/u/<user>/WorkDirectory/flash_builds/<simulation>_<id>/`): `flash4`,
+`build.json` (setup line, FLASH directory, materials, regions, date, host) and
+`source/` (Config, Makefile, Simulation_*.F90, flash.par, setup_command.txt).
+
+In the Cluster tab, **flash4** is either "Build new" or a build from the library
+(**List builds** reads it over ssh). With a library build, setup and make are
+skipped and its `flash4` is copied into the run folder.
+
+**Compatibility.** Densities, temperatures, region sizes and positions, laser,
+time, etc. are runtime parameters in flash.par, so they can change freely. What
+is compiled into flash4 is the setup line (dimension, geometry, block size,
+species, units), the number of materials and the number, shape and material of
+the regions. The GUI compares exactly these (a fingerprint of the compiled
+sources, ignoring the simulation name) and marks each build ✓ (fits) or ⚠, with
+the reason (e.g. `setup -nxb: build has 16, project needs 8`). If the library
+already holds a build of exactly the current sources, the GUI says so.
+
 ### Jobs tab
 
 ![Jobs tab](docs/screenshot_jobs.png)

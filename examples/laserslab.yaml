@@ -177,4 +177,5 @@ job:
   time: 0-00:10:00
   job_name: ''
   tables_location: node_tmp
+  build: ''
 extra_par: {}

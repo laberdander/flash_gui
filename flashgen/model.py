@@ -327,6 +327,8 @@ class Job:
     # where flash4 reads the EOS/opacity tables: "run_dir" = copied into the run folder
     # (flash.par names them without a path), "node_tmp" = copied to /tmp/<user> on each node
     tables_location: str = "node_tmp"
+    # flash4 from the build library (folder name); empty = build a new one
+    build: str = ""
 
 
 @dataclass

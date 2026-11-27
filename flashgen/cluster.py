@@ -18,7 +18,9 @@ Everything runs over plain `ssh` (ProxyCommand for the jump host), so the keys /
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
+import json
 import os
 import re
 import shlex
@@ -32,7 +34,8 @@ from typing import Callable
 
 import yaml
 
-from .generator import generate, setup_command, table_files
+from .generator import (generate, make_config, make_customize_prolong, make_data, make_init,
+                        make_initblock, make_makefile, setup_command, table_files)
 from .model import Project, _from_plain, _to_plain
 
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".flashgen", "cluster.yaml")
@@ -56,6 +59,8 @@ class ClusterSettings:
     # optional own folder for the simulation sources, e.g. /u/USER/WorkDirectory/Simulations.
     # The files go to <sim_base>/<sim>; SimulationMain/<sim> becomes a link to it.
     sim_base: str = ""
+    # finished builds (flash4 + build.json + sources), one folder per build
+    build_library: str = "/u/USER/WorkDirectory/flash_builds"
     # command that runs its argument inside the build container. The build command is
     # appended as:  <container_command> bash -lc '<setup or make>'
     # Empty: build without a container.
@@ -241,9 +246,119 @@ def for_cluster(p: Project, s: ClusterSettings) -> Project:
     return q
 
 
+# ---------------------------------------------------------------- build library
+def _strip_defaults(config: str) -> str:
+    """Config without the default values of PARAMETERs: flash.par sets all of them."""
+    out = []
+    for line in config.splitlines():
+        if line.startswith("PARAMETER"):
+            line = " ".join(line.split()[:3])
+        elif line.startswith("#") or line.startswith("D "):
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def build_parts(p: Project) -> dict[str, str]:
+    """Everything that is compiled into flash4 (numbers in flash.par are not)."""
+    sim = re.compile(r"\b" + re.escape(p.sim_name) + r"\b")
+    parts = {"setup": setup_command(p),
+             "Config": _strip_defaults(make_config(p)),
+             "Simulation_data.F90": make_data(p),
+             "Simulation_init.F90": make_init(p),
+             "Simulation_initBlock.F90": make_initblock(p),
+             "Simulation_customizeProlong.F90": make_customize_prolong(p),
+             "Makefile": make_makefile(p)}
+    # the simulation name is not compiled into anything that matters
+    return {k: sim.sub("<SIM>", v) for k, v in parts.items()}
+
+
+def build_fingerprint(p: Project) -> str:
+    """Same fingerprint = the same flash4 can run this project (only flash.par differs)."""
+    h = hashlib.sha256()
+    for k, v in build_parts(p).items():
+        h.update(k.encode() + b"\0" + "\n".join(l.rstrip() for l in v.splitlines()).encode()
+                 + b"\0")
+    return h.hexdigest()[:12]
+
+
+def build_name(p: Project) -> str:
+    return f"{p.sim_name}_{build_fingerprint(p)[:8]}"
+
+
+def build_record(p: Project, s: ClusterSettings) -> dict:
+    return {"name": build_name(p), "sim": p.sim_name, "fingerprint": build_fingerprint(p),
+            "setup_command": setup_command(p), "flash_dir": s.flash_dir,
+            "species": [m.name for m in p.materials],
+            "regions": [f"{r.material}:{r.shape}" for r in p.regions],
+            "made_by": "flashgen"}
+
+
+def setup_options(cmd: str) -> dict[str, str]:
+    """Split a setup line into {option: value} (sim name under 'simulation')."""
+    toks = cmd.split()
+    out = {}
+    if len(toks) > 2:
+        out["simulation"] = toks[2]
+    for t in toks[3:]:
+        if t.startswith("-objdir="):
+            continue
+        k, _, v = t.partition("=")
+        out[k] = v or "on"
+    return out
+
+
+def compare_build(entry: dict, p: Project) -> list[str]:
+    """Differences between a library build and the current project (empty = compatible)."""
+    if entry.get("fingerprint") == build_fingerprint(p):
+        return []
+    diffs = []
+    a, b = setup_options(entry.get("setup_command", "")), setup_options(setup_command(p))
+    for k in sorted(set(a) | set(b)):
+        if k == "simulation":
+            continue
+        if a.get(k) != b.get(k):
+            diffs.append(f"setup {k}: build has {a.get(k, '(not set)')}, "
+                         f"project needs {b.get(k, '(not set)')}")
+    if entry.get("species") and entry["species"] != [m.name for m in p.materials]:
+        diffs.append(f"materials: build has {', '.join(entry['species'])}, project has "
+                     f"{', '.join(m.name for m in p.materials)}")
+    regs = [f"{r.material}:{r.shape}" for r in p.regions]
+    if entry.get("regions") is not None and entry.get("regions") != regs:
+        diffs.append("regions (number, shape or material) differ, and they are compiled "
+                     "into Simulation_initBlock")
+    if not diffs:
+        diffs.append("the compiled source files differ (e.g. a different flashgen version "
+                     "or hand edits)")
+    return diffs
+
+
+def list_builds(s: ClusterSettings, log: Callable[[str], None]) -> list[dict] | None:
+    """build.json of every build in the library (newest first)."""
+    lib = shlex.quote(s.expand(s.build_library).rstrip("/"))
+    cmd = (f"for d in $(ls -1dt {lib}/*/ 2>/dev/null); do "
+           "if [ -f \"$d/build.json\" ] && [ -x \"$d/flash4\" ]; then "
+           "echo \"@@BUILD $d\"; cat \"$d/build.json\"; echo; fi; done; echo @@END")
+    rc, out = _run(ssh_argv(s, cmd), None, lambda _l: None)
+    if rc != 0 or "@@END" not in out:
+        log(out.strip() or f"ssh failed (exit code {rc})")
+        return None
+    builds = []
+    for chunk in out.split("@@BUILD ")[1:]:
+        path, _, body = chunk.partition("\n")
+        body = body.split("@@END")[0]
+        try:
+            d = json.loads(body)
+        except ValueError:
+            d = {}
+        d.setdefault("name", os.path.basename(path.strip().rstrip("/")))
+        builds.append(d)
+    return builds
+
+
 GROUPS = {"stage": "upload", "copy_setup": "upload", "setup": "build", "make": "build",
           "run_folder": "prepare", "tables": "prepare", "submit": "submit",
-          "cleanup": "prepare"}
+          "cleanup": "prepare", "save_build": "build", "use_build": "build"}
 
 
 @dataclass
@@ -265,11 +380,17 @@ def plan(p: Project, s: ClusterSettings, run_name: str) -> list[RemoteStep]:
     stage = f'"${{HOME:?}}/.flashgen_stage/{sim}"'
     tables = [os.path.basename(t) for t in table_files(p)]
     j = p.job
+    lib = s.expand(s.build_library).rstrip("/")
+    reuse = bool(j.build.strip())
+    rec = build_record(p, s)
+    js = json.dumps(rec, indent=2).replace("\\", "\\\\").replace("$", "\\$").replace("`", "\\`")
     pre = "\n".join(["set -euo pipefail",
                      f"FLASH_DIR={s.flash_dir}",     # unquoted on purpose: allow ~ and $HOME
                      f"STAGE=$HOME/.flashgen_stage/{sim}",
                      f"RUN_DIR={q(run_dir)}",
-                     f"OBJ={q(objdir)}"]) + "\n"
+                     f"OBJ={q(objdir)}",
+                     f"LIB={q(lib)}"]
+                    + ([f"BUILD={q(lib + '/' + p.job.build)}"] if reuse else [])) + "\n"
 
     def in_container(cmd: str) -> str:
         # </dev/null: the container must not read the rest of the script from stdin
@@ -304,7 +425,7 @@ def plan(p: Project, s: ClusterSettings, run_name: str) -> list[RemoteStep]:
             'mkdir -p "$SIMDIR"',
             'cp "$STAGE"/setup/* "$SIMDIR"/',
             'ls -l "$SIMDIR"']
-    return [
+    steps = [
         RemoteStep("stage", "Upload generated files and job scripts",
                    f"rm -rf {stage} && mkdir -p {stage} && tar xzf - -C {stage} && ls -R {stage}",
                    upload=True),
@@ -314,9 +435,10 @@ def plan(p: Project, s: ClusterSettings, run_name: str) -> list[RemoteStep]:
         RemoteStep("make", "Compile (make)" + where, pre + in_container(
             f"set -e; cd {s.flash_dir}/{objdir} && make -j {int(s.make_jobs)} && ls -l flash4")
             + "\n" + 'test -x "$FLASH_DIR/$OBJ/flash4" || { echo "flash4 was not built"; exit 1; }'),
-        RemoteStep("run_folder", "Create run folder", pre + "\n".join([
+        RemoteStep("run_folder", "Create run folder" + (f" with build {p.job.build}"
+                                                         if reuse else ""), pre + "\n".join([
             'mkdir -p "$RUN_DIR"',
-            'cp "$FLASH_DIR/$OBJ/flash4" "$RUN_DIR"/',
+            f'cp "$BUILD"/flash4 "$RUN_DIR"/' if reuse else 'cp "$FLASH_DIR/$OBJ/flash4" "$RUN_DIR"/',
             'cp "$STAGE"/setup/flash.par "$RUN_DIR"/',
             'cp "$STAGE"/jobs/* "$RUN_DIR"/',
             'chmod +x "$RUN_DIR"/*.sh',
@@ -330,6 +452,27 @@ def plan(p: Project, s: ClusterSettings, run_name: str) -> list[RemoteStep]:
         RemoteStep("cleanup", "Delete the temporary upload folder",
                    pre + 'rm -rf "${STAGE:?}"\necho "deleted $STAGE"'),
     ]
+    save = RemoteStep("save_build", f"Save build to the library as {rec['name']}", pre + "\n".join([
+        f'DEST="$LIB/{rec["name"]}"',
+        'mkdir -p "$DEST/source"',
+        'cp "$FLASH_DIR/$OBJ/flash4" "$DEST"/',
+        'for f in Config Makefile setup_command.txt flash.par "$STAGE"/setup/*.F90; do',
+        '  f=$(basename "$f"); cp "$STAGE/setup/$f" "$DEST/source/" 2>/dev/null || true',
+        'done',
+        "cat > \"$DEST/build.json\" <<EOF_BUILD",
+        js[:-2] + f',\n  "built": "$(date \'+%Y-%m-%d %H:%M\')",\n  "built_on": "$(hostname)"\n}}',
+        "EOF_BUILD",
+        'ls -l "$DEST" && cat "$DEST/build.json"']))
+    if reuse:
+        check = RemoteStep("use_build", f"Check build {j.build} in the library", pre + "\n".join([
+            'test -x "$BUILD/flash4" || { echo "no flash4 in $BUILD"; exit 1; }',
+            'cat "$BUILD/build.json" 2>/dev/null || true']))
+        steps = [st for st in steps if st.key not in ("copy_setup", "setup", "make")]
+        steps.insert(1, check)
+    else:
+        i = [st.key for st in steps].index("make")
+        steps.insert(i + 1, save)
+    return steps
 
 
 def filter_plan(steps: list[RemoteStep], groups: Steps) -> list[RemoteStep]:
