@@ -474,3 +474,128 @@ def job_status(s: ClusterSettings, job_id: str, log: Callable[[str], None]) -> N
     _run(ssh_argv(s, f"squeue -j {jid} 2>/dev/null || true; "
                      f"sacct -j {jid} --format=JobID,JobName,State,Elapsed,NNodes 2>/dev/null || true"),
          None, log)
+
+
+# ---------------------------------------------------------------- submitted jobs
+JOBS_FILE = os.path.join(os.path.expanduser("~"), ".flashgen", "jobs.yaml")
+
+
+@dataclass
+class JobRecord:
+    """A submitted job, remembered in ~/.flashgen/jobs.yaml."""
+    job_id: str = ""
+    sim: str = ""
+    run_dir: str = ""
+    log_file: str = ""        # FLASH log file name (flash.par log_file), in run_dir
+    tmax: float = 0.0         # end time of the simulation [s], for the progress
+    submitted: str = ""       # local time of submission
+    login_host: str = ""
+
+
+def load_jobs(path: str = JOBS_FILE) -> list[JobRecord]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f) or []
+    except FileNotFoundError:
+        return []
+    return [_from_plain(JobRecord, d) for d in data if isinstance(d, dict)]
+
+
+def save_jobs(jobs: list[JobRecord], path: str = JOBS_FILE) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        yaml.safe_dump([_to_plain(j) for j in jobs], f, sort_keys=False)
+
+
+def record_job(p: Project, s: ClusterSettings, job_id: str, run_dir: str,
+               path: str = JOBS_FILE) -> JobRecord:
+    rec = JobRecord(job_id=str(job_id), sim=p.sim_name, run_dir=run_dir,
+                    log_file=p.output.log_file, tmax=float(p.physics.tmax),
+                    submitted=datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    login_host=s.login_host)
+    jobs = [j for j in load_jobs(path) if j.job_id != rec.job_id]
+    save_jobs([rec] + jobs, path)
+    return rec
+
+
+# FLASH log file:  [ 11-27-2026  10:15:32.123 ] step: n=123 t=1.234560E-10 dt=1.000000E-13
+_LOG_STEP = re.compile(r"step:\s*n=\s*(\d+)\s+t=\s*(\S+)\s+dt=\s*(\S+)")
+# FLASH stdout:      123 1.2346E-10 1.0000E-13  ( ... ) | ...
+_OUT_STEP = re.compile(r"^\s*(\d+)\s+([-+0-9.Ee]+)\s+([-+0-9.Ee]+)\s")
+
+
+def _info_script(jobs: list[JobRecord]) -> str:
+    q = shlex.quote
+    lines = []
+    for j in jobs:
+        jid = q(j.job_id)
+        d = q(j.run_dir)
+        lines += [
+            f"echo '@@JOB '{jid}",
+            f"st=$(squeue -h -j {jid} -o '%T|%M|%D' 2>/dev/null | head -1)",
+            f"if [ -z \"$st\" ]; then st=$(sacct -n -X -P -j {jid} -o State,Elapsed,NNodes "
+            "2>/dev/null | head -1); fi",
+            "echo \"@@STATE ${st:-UNKNOWN}\"",
+            f"echo \"@@LOG $(grep -h 'step: n=' {d}/{q(j.log_file or 'none')} 2>/dev/null | tail -1)\"",
+            f"echo \"@@OUT $(grep -hE '^ +[0-9]+ +[-+0-9.Ee]+ +[-+0-9.Ee]+ ' "
+            f"{d}/{jid}.out.log 2>/dev/null | tail -1)\"",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def parse_info(text: str, jobs: list[JobRecord]) -> dict[str, dict]:
+    """{job_id: {"state", "elapsed", "nodes", "step", "time", "dt", "progress"}}"""
+    tmax = {j.job_id: j.tmax for j in jobs}
+    out: dict[str, dict] = {}
+    cur = None
+    for line in text.splitlines():
+        if line.startswith("@@JOB "):
+            cur = line[6:].strip()
+            out[cur] = {"state": "?", "elapsed": "", "nodes": "", "step": None,
+                        "time": None, "dt": None, "progress": None}
+        elif cur is None:
+            continue
+        elif line.startswith("@@STATE "):
+            parts = line[8:].strip().split("|")
+            out[cur]["state"] = parts[0].split()[0] if parts[0].strip() else "?"
+            if len(parts) > 1:
+                out[cur]["elapsed"] = parts[1]
+            if len(parts) > 2:
+                out[cur]["nodes"] = parts[2]
+        elif line.startswith(("@@LOG ", "@@OUT ")) and out[cur]["step"] is None:
+            body = line[6:]
+            m = (_LOG_STEP.search(body) if line.startswith("@@LOG ") else _OUT_STEP.match(body))
+            if m:
+                try:
+                    n, t, dt = int(m.group(1)), float(m.group(2)), float(m.group(3))
+                except ValueError:
+                    continue
+                out[cur].update(step=n, time=t, dt=dt)
+                if tmax.get(cur):
+                    out[cur]["progress"] = min(100.0, 100.0 * t / tmax[cur])
+    return out
+
+
+def job_info(s: ClusterSettings, jobs: list[JobRecord],
+             log: Callable[[str], None]) -> dict[str, dict] | None:
+    """Slurm state and the last FLASH step of every job, in one ssh call."""
+    if not jobs:
+        return {}
+    rc, out = _run(ssh_argv(s, "bash -s"), _info_script(jobs).encode(), lambda _l: None)
+    if rc != 0:
+        log(out.strip() or f"ssh failed (exit code {rc})")
+        for h in explain(out):
+            log("hint: " + h)
+        return None
+    return parse_info(out, jobs)
+
+
+def cancel_job(s: ClusterSettings, job_id: str, log: Callable[[str], None]) -> bool:
+    rc, _ = _run(ssh_argv(s, f"scancel {shlex.quote(job_id)} && echo cancelled job {shlex.quote(job_id)}"),
+                 None, log)
+    return rc == 0
+
+
+def tail_file(s: ClusterSettings, path: str, lines: int,
+              log: Callable[[str], None]) -> None:
+    _run(ssh_argv(s, f"tail -n {int(lines)} {shlex.quote(path)}"), None, log)

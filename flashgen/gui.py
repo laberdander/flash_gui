@@ -19,8 +19,8 @@ except ImportError:  # pragma: no cover
 
 from . import cluster, library
 from .elements import ELEMENTS, SYMBOLS, parse_formula
-from .generator import (generate, make_config, make_data, make_init, make_initblock,
-                        make_par, setup_command)
+from .generator import (generate, make_config, make_customize_prolong, make_data, make_init,
+                        make_initblock, make_makefile, make_par, setup_command)
 from .laser import fwhm_from_radius, radius_from_fwhm
 from .model import (EOS_TYPES, GEOMETRIES, SHAPES, TABLE_TYPES, Beam, Element, Material,
                     Project, Pulse, Region, resolve_beam)
@@ -1390,6 +1390,7 @@ class _Worker(QtCore.QThread):
 class ClusterTab(W.QWidget):
     """Build the setup on the cluster and submit the job (see flashgen/cluster.py)."""
     changed = QtCore.pyqtSignal()
+    job_submitted = QtCore.pyqtSignal()
 
     def __init__(self, project_getter):
         super().__init__()
@@ -1481,9 +1482,8 @@ class ClusterTab(W.QWidget):
         self.b_one = W.QPushButton("Run selected step")
         self.b_next = W.QPushButton("Run next step")
         self.b_all = W.QPushButton("Run all checked steps")
-        self.b_status = W.QPushButton("Job status")
         self.b_all.setMinimumHeight(32)
-        for b in (self.b_test, self.b_plan, self.b_status):
+        for b in (self.b_test, self.b_plan):
             btns.addWidget(b)
         btns.addStretch()
         for b in (self.b_one, self.b_next, self.b_all):
@@ -1526,7 +1526,6 @@ class ClusterTab(W.QWidget):
         self.b_one.clicked.connect(lambda: self._run_steps("selected"))
         self.b_next.clicked.connect(lambda: self._run_steps("next"))
         self.b_all.clicked.connect(lambda: self._run_steps("all"))
-        self.b_status.clicked.connect(self._status)
         self._load_settings()
 
     # settings ---------------------------------------------------------
@@ -1583,8 +1582,7 @@ class ClusterTab(W.QWidget):
         self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
 
     def _busy(self, busy):
-        for b in (self.b_test, self.b_plan, self.b_one, self.b_next, self.b_all,
-                  self.b_status):
+        for b in (self.b_test, self.b_plan, self.b_one, self.b_next, self.b_all):
             b.setEnabled(not busy)
         self.script.setReadOnly(busy)
 
@@ -1704,7 +1702,13 @@ class ClusterTab(W.QWidget):
                 return
             if res.get("job_id"):
                 self.last_job = res["job_id"]
-                self._log(f"\n✓ submitted: job {res['job_id']}")
+                run_dir = f"{cs.expand(cs.run_base).rstrip('/')}/{self._plan_name}"
+                try:
+                    cluster.record_job(p, cs, res["job_id"], run_dir)
+                except OSError as e:
+                    self._log(f"Could not save the job list: {e}")
+                self.job_submitted.emit()
+                self._log(f"\n✓ submitted: job {res['job_id']}. Follow it in the Jobs tab.")
             elif res.get("ok"):
                 rest = [i for i in range(n) if self._checked(i) and self._plan[i].status != "ok"]
                 self._log("\n✓ step done." + (f" Next: {rest[0] + 1}. {self._plan[rest[0]].title}"
@@ -1731,18 +1735,219 @@ class ClusterTab(W.QWidget):
         self._start(lambda log: cluster.test_connection(cs, log),
                     lambda ok: self._log("✓ connection works" if ok else "✗ connection failed"))
 
-    def _status(self):
-        jid, ok = W.QInputDialog.getText(self, "Job status", "Job ID:", text=self.last_job)
-        if ok and jid.strip():
-            cs = self.settings()
-            self._start(lambda log: cluster.job_status(cs, jid.strip(), log))
+
+
+# ----------------------------------------------------------------- jobs tab
+class JobsTab(W.QWidget):
+    """Submitted jobs: Slurm state, current FLASH step, log, cancel."""
+    COLS = ["Job ID", "Simulation", "State", "Step", "Sim. time [s]", "Progress", "dt [s]",
+            "Run time", "Submitted", "Run folder"]
+
+    def __init__(self, settings_getter):
+        super().__init__()
+        self.settings_getter = settings_getter
+        self.worker = None
+        self.jobs: list = []
+        self.info: dict = {}
+        v = W.QVBoxLayout(self)
+        btns = W.QHBoxLayout()
+        self.b_refresh = W.QPushButton("Refresh")
+        self.auto = W.QCheckBox("Refresh every")
+        self.auto_s = W.QSpinBox()
+        self.auto_s.setRange(15, 3600)
+        self.auto_s.setValue(60)
+        self.auto_s.setSuffix(" s")
+        self.b_log = W.QPushButton("Show FLASH log")
+        self.b_out = W.QPushButton("Show job output")
+        self.b_cancel = W.QPushButton("Cancel job")
+        self.b_add = W.QPushButton("Add job …")
+        self.b_remove = W.QPushButton("Remove from list")
+        for b in (self.b_refresh, self.auto, self.auto_s):
+            btns.addWidget(b)
+        btns.addStretch()
+        for b in (self.b_log, self.b_out, self.b_cancel, self.b_add, self.b_remove):
+            btns.addWidget(b)
+        v.addLayout(btns)
+        self.table = W.QTableWidget(0, len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        self.table.setSelectionBehavior(W.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(W.QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.verticalHeader().setVisible(False)
+        v.addWidget(self.table, 2)
+        self.updated = W.QLabel("Jobs you submit from the Cluster tab appear here. "
+                                "Click Refresh to ask the cluster for their state.")
+        self.updated.setWordWrap(True)
+        v.addWidget(self.updated)
+        self.log = W.QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
+        v.addWidget(self.log, 3)
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.auto.toggled.connect(self._auto)
+        self.auto_s.valueChanged.connect(lambda *_: self._auto(self.auto.isChecked()))
+        self.b_refresh.clicked.connect(self.refresh)
+        self.b_log.clicked.connect(lambda: self._tail("log"))
+        self.b_out.clicked.connect(lambda: self._tail("out"))
+        self.b_cancel.clicked.connect(self._cancel)
+        self.b_add.clicked.connect(self._add)
+        self.b_remove.clicked.connect(self._remove)
+        self.reload()
+
+    # list -------------------------------------------------------------
+    def reload(self):
+        self.jobs = cluster.load_jobs()
+        self._fill()
+
+    def _fill(self):
+        sel = self._current()
+        self.table.setRowCount(len(self.jobs))
+        for r, j in enumerate(self.jobs):
+            i = self.info.get(j.job_id, {})
+            prog = i.get("progress")
+            vals = [j.job_id, j.sim, i.get("state", ""),
+                    "" if i.get("step") is None else str(i["step"]),
+                    "" if i.get("time") is None else f"{i['time']:.4g}",
+                    "" if prog is None else f"{prog:.1f} %",
+                    "" if i.get("dt") is None else f"{i['dt']:.3g}",
+                    i.get("elapsed", ""), j.submitted, j.run_dir]
+            for c, t in enumerate(vals):
+                it = W.QTableWidgetItem(t)
+                if c == 2 and t:
+                    color = {"RUNNING": "#1a7f37", "PENDING": "#9a6700", "COMPLETED": "#555555"
+                             }.get(t, "#c00000")
+                    it.setForeground(QtGui.QColor(color))
+                self.table.setItem(r, c, it)
+        self.table.resizeColumnsToContents()
+        if sel is not None:
+            for r, j in enumerate(self.jobs):
+                if j.job_id == sel.job_id:
+                    self.table.selectRow(r)
+
+    def _current(self):
+        r = self.table.currentRow()
+        return self.jobs[r] if 0 <= r < len(self.jobs) else None
+
+    def _log(self, text):
+        self.log.appendPlainText(text)
+
+    def _busy(self, busy):
+        for b in (self.b_refresh, self.b_log, self.b_out, self.b_cancel):
+            b.setEnabled(not busy)
+
+    def _start(self, fn, done=None):
+        if self.worker is not None and self.worker.isRunning():
+            return False
+        self._busy(True)
+        self.worker = _Worker(fn)
+        self.worker.line.connect(self._log)
+        self.worker.finished_with.connect(lambda res: (self._busy(False), done and done(res)))
+        self.worker.start()
+        return True
+
+    def _auto(self, on):
+        self.timer.stop()
+        if on:
+            self.timer.start(self.auto_s.value() * 1000)
+
+    # actions ----------------------------------------------------------
+    def refresh(self):
+        self.jobs = cluster.load_jobs()
+        if not self.jobs:
+            self._fill()
+            return
+        cs, jobs = self.settings_getter(), list(self.jobs)
+        if not cs.login_host.strip():
+            self.updated.setText("Set the login host in the Cluster tab first.")
+            return
+
+        def done(info):
+            if info is None:
+                self.updated.setText("✗ Could not reach the cluster, see below.")
+                return
+            self.info = info
+            self._fill()
+            self.updated.setText("Updated " + QtCore.QTime.currentTime().toString("HH:mm:ss")
+                                 + ". Step and time come from the FLASH log file in the run "
+                                 "folder (or the job output).")
+
+        self.updated.setText("Asking the cluster …")
+        self._start(lambda log: cluster.job_info(cs, jobs, log), done)
+
+    def _tail(self, which):
+        j = self._current()
+        if j is None:
+            self._log("Select a job first.")
+            return
+        path = (f"{j.run_dir}/{j.log_file}" if which == "log"
+                else f"{j.run_dir}/{j.job_id}.out.log")
+        cs = self.settings_getter()
+        self.log.clear()
+        self._start(lambda log: cluster.tail_file(cs, path, 40, log))
+
+    def _cancel(self):
+        j = self._current()
+        if j is None:
+            self._log("Select a job first.")
+            return
+        if W.QMessageBox.question(
+                self, "Cancel job",
+                f"Cancel job {j.job_id} ({j.sim}) with scancel?\nThe run folder is kept."
+        ) != W.QMessageBox.StandardButton.Yes:
+            return
+        cs = self.settings_getter()
+        self._start(lambda log: cluster.cancel_job(cs, j.job_id, log),
+                    lambda ok: QtCore.QTimer.singleShot(2000, self.refresh) if ok else None)
+
+    def _add(self):
+        jid, ok = W.QInputDialog.getText(self, "Add job", "Slurm job ID:")
+        if not ok or not jid.strip():
+            return
+        rd, ok = W.QInputDialog.getText(self, "Add job", "Run folder on the cluster:")
+        if not ok:
+            return
+        lf, ok = W.QInputDialog.getText(self, "Add job", "FLASH log file name (log_file):",
+                                        text="lasslab.log")
+        if not ok:
+            return
+        jobs = [j for j in cluster.load_jobs() if j.job_id != jid.strip()]
+        jobs.insert(0, cluster.JobRecord(job_id=jid.strip(), sim="", run_dir=rd.strip(),
+                                         log_file=lf.strip()))
+        cluster.save_jobs(jobs)
+        self.reload()
+
+    def _remove(self):
+        j = self._current()
+        if j is None:
+            return
+        cluster.save_jobs([x for x in cluster.load_jobs() if x.job_id != j.job_id])
+        self.info.pop(j.job_id, None)
+        self.reload()
 
 
 # ----------------------------------------------------------------- files tab
 class FilesTab(W.QWidget):
-    def __init__(self):
+    changed = QtCore.pyqtSignal()
+    MODES = [("For the cluster (exactly what is uploaded)", "cluster"),
+             ("Local, as set in the Output tab", "local")]
+
+    def __init__(self, settings_getter):
         super().__init__()
+        self.settings_getter = settings_getter
         v = W.QVBoxLayout(self)
+        top = W.QHBoxLayout()
+        top.addWidget(W.QLabel("Show files"))
+        self.mode = W.QComboBox()
+        for t, k in self.MODES:
+            self.mode.addItem(t, k)
+        self.mode.setToolTip("“For the cluster” applies the Cluster tab settings (table paths "
+                             "in flash.par, no DATAFILES) and is also what “Generate files” "
+                             "writes.")
+        self.mode.currentIndexChanged.connect(lambda *_: self.changed.emit())
+        top.addWidget(self.mode, 1)
+        v.addLayout(top)
         self.setup = W.QLineEdit()
         self.setup.setReadOnly(True)
         v.addWidget(W.QLabel("Setup line:"))
@@ -1751,7 +1956,8 @@ class FilesTab(W.QWidget):
         self.edits = {}
         mono = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont)
         for n in ("Config", "flash.par", "Simulation_data.F90", "Simulation_init.F90",
-                  "Simulation_initBlock.F90"):
+                  "Simulation_initBlock.F90", "Makefile", "Simulation_customizeProlong.F90",
+                  cluster.JOB_SCRIPT):
             e = W.QPlainTextEdit()
             e.setReadOnly(True)
             e.setFont(mono)
@@ -1759,20 +1965,33 @@ class FilesTab(W.QWidget):
             self.tabs.addTab(e, n)
         v.addWidget(self.tabs)
 
+    def for_cluster(self) -> bool:
+        return self.mode.currentData() == "cluster"
+
+    def target(self, p: Project) -> Project:
+        """The project as the files are previewed and generated."""
+        return cluster.for_cluster(p, self.settings_getter()) if self.for_cluster() else p
+
     def show_project(self, p: Project, problems: list[str]):
         if problems:
             for e in self.edits.values():
                 e.setPlainText("Project not valid yet:\n  - " + "\n  - ".join(problems))
             self.setup.setText("")
             return
-        gens = {"Config": make_config, "flash.par": make_par, "Simulation_data.F90": make_data,
-                "Simulation_init.F90": make_init, "Simulation_initBlock.F90": make_initblock}
-        for n, fn in gens.items():
-            e = self.edits[n]
+        q = self.target(p)
+        texts = {"Config": make_config(q), "flash.par": make_par(q),
+                 "Simulation_data.F90": make_data(q), "Simulation_init.F90": make_init(q),
+                 "Simulation_initBlock.F90": make_initblock(q), "Makefile": make_makefile(q),
+                 "Simulation_customizeProlong.F90": make_customize_prolong(q)}
+        if self.for_cluster():
+            texts.update(cluster.job_scripts(q, self.settings_getter()))
+        else:
+            texts[cluster.JOB_SCRIPT] = "(only for the cluster: choose “For the cluster” above)"
+        for n, e in self.edits.items():
             pos = e.verticalScrollBar().value()
-            e.setPlainText(fn(p))
+            e.setPlainText(texts.get(n, ""))
             e.verticalScrollBar().setValue(pos)
-        self.setup.setText(setup_command(p))
+        self.setup.setText(setup_command(q))
 
 
 # ----------------------------------------------------------------- main window
@@ -1788,12 +2007,15 @@ class MainWindow(W.QMainWindow):
         self.laser = LaserTab(self._current_mesh)
         self.phys = PhysicsTab()
         self.out = OutputTab()
-        self.files = FilesTab()
         self.cluster = ClusterTab(self.project)
+        self.files = FilesTab(self.cluster.settings)
+        self.jobs = JobsTab(self.cluster.settings)
+        self.cluster.job_submitted.connect(self.jobs.refresh)
         for w, t in ((self.mesh, "Domain && mesh"), (self.mats, "Materials"),
                      (self.regs, "Regions"), (self.laser, "Laser"),
                      (self.phys, "Physics && time"), (self.out, "Output"),
-                     (self.files, "Files (preview)"), (self.cluster, "Cluster")):
+                     (self.files, "Files (preview)"), (self.cluster, "Cluster"),
+                     (self.jobs, "Jobs")):
             sc = W.QScrollArea()
             sc.setWidgetResizable(True)
             sc.setWidget(w)
@@ -1821,7 +2043,8 @@ class MainWindow(W.QMainWindow):
         self._timer.setSingleShot(True)
         self._timer.setInterval(250)
         self._timer.timeout.connect(self.refresh)
-        for t in (self.mesh, self.regs, self.laser, self.phys, self.out, self.cluster):
+        for t in (self.mesh, self.regs, self.laser, self.phys, self.out, self.cluster,
+                  self.files):
             t.changed.connect(self._timer.start)
         self.mesh.changed.connect(self.laser.update_info)
         self.mats.changed.connect(self._materials_changed)
@@ -1940,14 +2163,19 @@ class MainWindow(W.QMainWindow):
                                        f"{out} already exists. Overwrite the files?")
             if r != W.QMessageBox.StandardButton.Yes:
                 return
-        files = generate(p, out)
+        q = self.files.target(p)
+        files = generate(q, out)
+        if self.files.for_cluster():
+            for name, text in cluster.job_scripts(q, self.cluster.settings()).items():
+                with open(os.path.join(out, name), "w", encoding="utf-8", newline="\n") as f:
+                    f.write(text)
         p.save(os.path.join(out, "project.yaml"))
         miss = files["_missing_tables"]
         warn = (f"\n\nNote: these tables are still missing in the folder:\n{miss}" if miss else "")
         W.QMessageBox.information(
             self, "Done",
             f"Files written to\n{out}\n\nNext step on the cluster:\n"
-            f"{setup_command(p)}\n\n(see README.txt in the folder){warn}")
+            f"{setup_command(q)}\n\n(see README.txt in the folder){warn}")
 
 
 def main(argv=None) -> int:

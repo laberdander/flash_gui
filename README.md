@@ -137,6 +137,26 @@ Requirements: an OpenSSH client and key-based login to the jump host and the
 login node (see below), because ssh runs with `BatchMode=yes` and cannot ask
 for a password.
 
+### Jobs tab
+
+![Jobs tab](docs/screenshot_jobs.png)
+
+Every job submitted from the Cluster tab is remembered in `~/.flashgen/jobs.yaml`
+and listed in the **Jobs** tab. **Refresh** (or "Refresh every …") asks the cluster
+in one ssh call for the Slurm state (`squeue`, or `sacct` for finished jobs) and the
+last `step: n=… t=… dt=…` line of the FLASH log file in the run folder (or of the
+job output `<job id>.out.log`). Progress is the simulation time divided by `tmax`.
+**Show FLASH log** / **Show job output** print their last 40 lines, **Cancel job**
+runs `scancel` (the run folder is kept). Jobs submitted by hand can be added with
+**Add job …**.
+
+### Files preview
+
+The Files tab shows the files exactly as they are uploaded to the cluster
+(table paths in flash.par from the Cluster tab settings, plus `flash-job.sh`);
+**Generate files …** writes the same version. Switch the preview to "Local" to
+get the files as set in the Output tab instead.
+
 ### SSH keys on Windows
 
 The GUI runs `ssh` without a terminal, so it cannot ask for a password and fails
