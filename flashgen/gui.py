@@ -1462,7 +1462,7 @@ class ClusterTab(W.QWidget):
         stp = W.QGroupBox("Run")
         sl = W.QFormLayout(stp)
         self.tables_loc = W.QComboBox()
-        self.tables_loc.addItem("Run folder, then /tmp/<user> on every node (flash-initialize.sh)",
+        self.tables_loc.addItem("Run folder, then /tmp/<user> on every node",
                                 "node_tmp")
         self.tables_loc.addItem("Run folder only (flash.par without path)", "run_dir")
         self.tables_loc.currentIndexChanged.connect(lambda *_: self.changed.emit())

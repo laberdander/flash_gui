@@ -318,10 +318,10 @@ class Output:
 @dataclass
 class Job:
     """Slurm settings for the run (used by the cluster workflow)."""
-    ntasks: int = 48              # total MPI ranks (submit.sh -c)
-    ranks_per_node: int = 24      # submit.sh -r
-    mem_per_cpu: str = "2G"       # submit.sh -m
-    partition: str = "debug"      # submit.sh -q
+    ntasks: int = 48              # total MPI ranks (flash-job.sh -c)
+    ranks_per_node: int = 24      # flash-job.sh -r
+    mem_per_cpu: str = "2G"       # flash-job.sh -m
+    partition: str = "debug"      # flash-job.sh -q
     time: str = "0-00:10:00"      # sbatch --time
     job_name: str = ""            # empty: simulation name
     # where flash4 reads the EOS/opacity tables: "run_dir" = copied into the run folder

@@ -103,11 +103,15 @@ needed):
 2. **Build** inside the build container: `./setup … -objdir=obj_<simulation>`,
    then `make`
 3. **Run folder**: create `<run base>/<simulation>_<date>_<time>/` on lustre with
-   `flash4`, `flash.par` and the job scripts `submit.sh`, `run-file.sh`,
-   `execute.sh`
+   `flash4`, `flash.par` and the job script `flash-job.sh`
 4. **Tables**: copy the EOS/opacity tables into the run folder (from the local
    table folder if it has them, otherwise from the table store on the cluster)
-5. **Submit** with `./submit.sh -c <ranks> -r <ranks per node> -m <mem> -q <queue>`
+5. **Submit** with `./flash-job.sh submit -c <ranks> -r <ranks per node> -m <mem> -q <queue>`
+
+`flash-job.sh` is one script that replaces `submit.sh`, `run-file.sh`, `execute.sh`,
+`flash-initialize.sh` and `flash-finalize.sh`. `submit` (the default) calls sbatch
+with `flash-job.sh run`, which runs `init` (tables to `/tmp/$USER`), `exec` (flash4
+in the container) and `fini` (remove the tables) with srun.
 6. **Clean up**: delete the temporary upload folder `~/.flashgen_stage/<simulation>`
    on the login node
 
@@ -124,8 +128,8 @@ behind the `pp-dask` alias:
 `singularity exec -B /usr/lib64/slurm -B /etc/slurm -B /var/run/munge -B /var/spool/slurm -B /var/lib/sss/pipes -B /cvmfs -B /lustre /cvmfs/phelix.gsi.de/sifs/cpu/dev/rlx9_ompi_ucx_flash.sif`.
 
 **Where the tables go.** By default the tables are copied into the run folder,
-and `run-file.sh` calls `flash-initialize.sh`, which copies them to `/tmp/$USER` on
-every node before flash4 starts (`flash-finalize.sh` removes them afterwards).
+and the job (`flash-job.sh init`) copies them to `/tmp/$USER` on every node
+before flash4 starts (`flash-job.sh fini` removes them afterwards).
 flash.par reads them from `/tmp/<user>/<file>`. The other option ("Run folder
 only") skips the node copy and lets flash.par name the tables without a path.
 
