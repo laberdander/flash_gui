@@ -126,6 +126,13 @@ def make_config(p: Project) -> str:
             a(f"D sim_reg{i}_{q} {q} of region {i}")
             a(f"PARAMETER sim_reg{i}_{q} REAL {fnum(getattr(r, q))}")
         a("")
+    if p.uses_sesame():
+        a("# SESAME EOS: patched reader eos_tabReadSesameTables.F90 in this folder")
+        a("D sim_sesNegMode negative SESAME P/E: strict (cut T rows), zero (clip), flash (original)")
+        a(f'PARAMETER sim_sesNegMode STRING "{p.physics.ses_neg_mode}"')
+        a("D sim_sesGridPoints points per axis of the common SESAME (rho, T) grid")
+        a(f"PARAMETER sim_sesGridPoints INTEGER {int(p.physics.ses_grid_points)}")
+        a("")
     a("D lase_variable saves (density of) the irradiated energy from EnergyDeposition unit, "
       "cf. RP ed_irradVarName")
     a("VARIABLE lase TYPE: PER_VOLUME")
@@ -593,6 +600,10 @@ def make_par(p: Project) -> str:
     kv("smallt", 1.0)
     kv("smallx", float(ph.smallx))
     kv("eos_useLogTables", False)
+    if p.uses_sesame():
+        L.append("# SESAME tables (patched reader): strict | zero | flash")
+        kv("sim_sesNegMode", p.physics.ses_neg_mode)
+        kv("sim_sesGridPoints", int(p.physics.ses_grid_points))
 
     L += _banner("HYDRO PARAMETERS")
     for k, v in [("useHydro", True), ("order", 3), ("slopeLimiter", "minmod"),
@@ -740,6 +751,17 @@ def make_customize_prolong(p: Project) -> str:
         return f.read().replace("SimulationMain/LaserSlab/", f"SimulationMain/{p.sim_name}/", 1)
 
 
+def extra_sources(p: Project) -> dict[str, str]:
+    """Patched FLASH source files that go into the simulation folder (setup uses a file in
+    the simulation folder instead of the unit's file with the same name)."""
+    out = {}
+    if p.uses_sesame():
+        name = "eos_tabReadSesameTables.F90"
+        with open(os.path.join(_TEMPLATES, "sesame", name), encoding="utf-8") as f:
+            out[name] = f.read()
+    return out
+
+
 def generate(p: Project, outdir: str) -> dict[str, str]:
     """Validate and write all files. Returns {filename: content}.
 
@@ -760,6 +782,7 @@ def generate(p: Project, outdir: str) -> dict[str, str]:
         "setup_command.txt": setup_command(p) + "\n",
         "README.txt": make_readme(p),
     }
+    files.update(extra_sources(p))
     os.makedirs(outdir, exist_ok=True)
     for name, text in files.items():
         with open(os.path.join(outdir, name), "w", encoding="utf-8") as f:

@@ -23,7 +23,13 @@ MATERIAL_NAME_RE = re.compile(r"^[a-z][a-z0-9]{0,3}$")
 GEOMETRIES = {1: ["cartesian", "spherical"], 2: ["cartesian", "cylindrical"]}
 SHAPES = {1: ["layer"], 2: ["layer", "rect", "circle"]}
 EOS_TYPES = ["eos_tab", "eos_gam"]
-TABLE_TYPES = ["ionmix4", "ionmix6", "propaceos"]
+TABLE_TYPES = ["ionmix4", "ionmix6", "propaceos"]          # opacity and EOS tables
+EOS_TABLE_TYPES = TABLE_TYPES + ["sesame"]                 # SESAME only provides EOS
+# what the patched SESAME reader does with negative P/E (solid/tension region):
+#   strict = drop every T row up to the highest T with a negative entry at any density
+#   zero   = keep all T > 0 rows, set negative P and E to zero
+#   flash  = original FLASH 4.8 cut (leaves negative pressures), for comparison
+SES_NEG_MODES = ["strict", "zero", "flash"]
 OPACITY_KINDS = ["op_tabpa", "op_tabpe", "op_tabro", "op_constant"]
 MAX_STRING_LENGTH = 80   # FLASH string runtime parameters are cut at this length
 
@@ -293,6 +299,9 @@ class Physics:
     dtmin: float = 1.0e-16
     dtmax: float = 3.0e-09
     smallx: float = 1.0e-99
+    # SESAME EOS tables (only used if a material has EOS table type "sesame")
+    ses_neg_mode: str = "strict"     # see SES_NEG_MODES
+    ses_grid_points: int = 300       # common (rho, T) grid per axis; FLASH itself uses 100
 
 
 @dataclass
@@ -385,6 +394,9 @@ class Project:
                 return m
         raise KeyError(name)
 
+    def uses_sesame(self) -> bool:
+        return any(m.eos_type == "eos_tab" and m.eos_subtype == "sesame" for m in self.materials)
+
     def table_path(self, fname: str) -> str:
         """Table file name as written into flash.par."""
         d = self.output.cluster_table_dir.strip()
@@ -431,11 +443,18 @@ class Project:
         for n in names:
             if n in reserved:
                 err.append(f"Material name '{n}' clashes with a FLASH variable.")
+        if self.uses_sesame():
+            if self.physics.ses_neg_mode not in SES_NEG_MODES:
+                err.append(f"SESAME negative-value mode must be one of {', '.join(SES_NEG_MODES)}.")
+            if self.physics.ses_grid_points < 10:
+                err.append("SESAME grid points must be at least 10.")
         if self.background not in names:
             err.append(f"Background material '{self.background}' is not defined.")
         for m in self.materials:
             if m.eos_type not in EOS_TYPES:
                 err.append(f"{m.name}: unknown EOS type '{m.eos_type}'.")
+            if m.eos_type == "eos_tab" and m.eos_subtype not in EOS_TABLE_TYPES:
+                err.append(f"{m.name}: unknown EOS table type '{m.eos_subtype}'.")
             if m.eos_type == "eos_gam" and m.gamma is None:
                 err.append(f"{m.name}: eos_gam needs a gamma value.")
             if m.rho <= 0:

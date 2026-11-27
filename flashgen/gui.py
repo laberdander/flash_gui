@@ -22,8 +22,8 @@ from .elements import ELEMENTS, SYMBOLS, parse_formula
 from .generator import (generate, make_config, make_customize_prolong, make_data, make_init,
                         make_initblock, make_makefile, make_par, setup_command)
 from .laser import fwhm_from_radius, radius_from_fwhm
-from .model import (EOS_TYPES, GEOMETRIES, SHAPES, TABLE_TYPES, Beam, Element, Material,
-                    Project, Pulse, Region, auto_material_name, resolve_beam)
+from .model import (EOS_TABLE_TYPES, EOS_TYPES, GEOMETRIES, SHAPES, TABLE_TYPES, Beam,
+                    Element, Material, Project, Pulse, Region, auto_material_name, resolve_beam)
 
 W = QtWidgets
 
@@ -432,12 +432,12 @@ MAT_COLS = [("name", "Species (≤4)"), ("label", "Label"), ("elements", "Compos
             ("use_opacity", "Opacity"), ("op_filetype", "Opacity type"), ("op_file", "Opacity file"),
             ("op_absorb", "Absorb"), ("op_emiss", "Emiss"), ("op_trans", "Trans")]
 FLOAT_FIELDS = {"A", "Z", "Zmin", "gamma", "rho", "tele", "tion", "trad"}
-COMBO_FIELDS = {"eos_type": EOS_TYPES, "eos_subtype": TABLE_TYPES, "op_filetype": TABLE_TYPES,
+COMBO_FIELDS = {"eos_type": EOS_TYPES, "eos_subtype": EOS_TABLE_TYPES, "op_filetype": TABLE_TYPES,
                 "op_absorb": ["op_tabpa", "op_constant"], "op_emiss": ["op_tabpe", "op_constant"],
                 "op_trans": ["op_tabro", "op_constant"]}
 COL = {f: i for i, (f, _) in enumerate(MAT_COLS)}
 TABLE_FIELDS = ("eos_table", "op_file")      # combo boxes listing the table folder(s)
-TABLE_EXT = (".cn4", ".prp", ".imx", ".ionmix", ".ionmix4", ".ionmix6", ".dat")
+TABLE_EXT = (".cn4", ".prp", ".imx", ".ionmix", ".ionmix4", ".ionmix6", ".dat", ".ses")
 
 
 class ElementsButton(W.QPushButton):
@@ -1419,6 +1419,21 @@ class PhysicsTab(W.QWidget):
         self.flcoef = FloatEdit()
         self.hx = W.QCheckBox("Electron-ion heat exchange")
         self.tmax, self.cfl, self.dtinit, self.dtmin, self.dtmax = (FloatEdit() for _ in range(5))
+        # SESAME EOS (patched reader; runtime parameters, so the same flash4 runs every mode)
+        self.ses_mode = W.QComboBox()
+        for m, txt in (("strict", "strict: cut T rows until no negative P/E is left"),
+                       ("zero", "zero: keep all T, set negative P/E to 0"),
+                       ("flash", "flash: original FLASH 4.8 cut (keeps negatives)")):
+            self.ses_mode.addItem(txt, m)
+        self.ses_mode.setToolTip(
+            "Only used if a material has EOS table type 'sesame'. Written to flash.par as\n"
+            "sim_sesNegMode, so you can compare the modes with the same flash4 binary.\n"
+            "strict: Al 3717 starts at 5802 K, colder matter is clamped to that row.\n"
+            "zero: keeps room temperature; tension (P<0) becomes P=0.")
+        self.ses_grid = W.QSpinBox()
+        self.ses_grid.setRange(10, 2000)
+        self.ses_grid.setToolTip("Points per axis of the common SESAME (rho, T) grid "
+                                 "(sim_sesGridPoints). FLASH's own reader uses 100.")
         f.addRow(self.three_t)
         f.addRow(self.rad)
         f.addRow("Group bounds [eV]", self.bounds)
@@ -1431,6 +1446,10 @@ class PhysicsTab(W.QWidget):
         f.addRow("dtinit [s]", self.dtinit)
         f.addRow("dtmin [s]", self.dtmin)
         f.addRow("dtmax [s]", self.dtmax)
+        f.addRow("SESAME negative P/E", self.ses_mode)
+        f.addRow("SESAME grid points", self.ses_grid)
+        self.ses_mode.currentIndexChanged.connect(lambda *_: self.changed.emit())
+        self.ses_grid.valueChanged.connect(lambda *_: self.changed.emit())
         for w in (self.three_t, self.rad, self.cond, self.hx):
             w.stateChanged.connect(lambda *_: self.changed.emit())
         for w in (self.bounds, self.rt_bc, self.flcoef, self.tmax, self.cfl, self.dtinit,
@@ -1449,6 +1468,9 @@ class PhysicsTab(W.QWidget):
         for w, v in ((self.tmax, ph.tmax), (self.cfl, ph.cfl), (self.dtinit, ph.dtinit),
                      (self.dtmin, ph.dtmin), (self.dtmax, ph.dtmax)):
             w.setValue(v)
+        i = self.ses_mode.findData(ph.ses_neg_mode)
+        self.ses_mode.setCurrentIndex(max(i, 0))
+        self.ses_grid.setValue(int(ph.ses_grid_points))
 
     def store(self, p: Project):
         ph = p.physics
@@ -1461,6 +1483,8 @@ class PhysicsTab(W.QWidget):
         ph.heat_exchange = self.hx.isChecked()
         ph.tmax, ph.cfl, ph.dtinit, ph.dtmin, ph.dtmax = (
             w.value() for w in (self.tmax, self.cfl, self.dtinit, self.dtmin, self.dtmax))
+        ph.ses_neg_mode = self.ses_mode.currentData()
+        ph.ses_grid_points = self.ses_grid.value()
 
 
 # ----------------------------------------------------------------- output tab
