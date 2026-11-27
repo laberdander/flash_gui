@@ -15,10 +15,12 @@ Everything runs over plain `ssh` (with -J for the jump host), so the keys / agen
 """
 from __future__ import annotations
 
+import copy
 import io
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -40,7 +42,7 @@ class ClusterSettings:
     login_host: str = ""             # cluster login node, e.g. login.example.org
     jump_host: str = ""              # optional, e.g. user@gateway.example.org
     user: str = ""                   # cluster user name (empty: ssh default)
-    ssh_options: str = "-o BatchMode=yes -o ConnectTimeout=20"
+    ssh_options: str = ""            # extra options; BatchMode and ConnectTimeout are always set
     ssh_command: str = "ssh"
     # build
     flash_dir: str = "~/FLASH4.8"    # FLASH installation on the cluster
@@ -198,10 +200,19 @@ def check(p: Project, s: ClusterSettings) -> list[str]:
         err.append("Cluster: set your user name (paths still contain 'USER').")
     want = f"/tmp/{s.user}" if s.user else ""
     have = p.output.cluster_table_dir.rstrip("/")
-    if table_files(p) and want and have != want:
+    if table_files(p) and want and have and have != want:
         err.append(f"Output tab: 'Table folder on the cluster' is '{have or '(empty)'}', but the "
                    f"job copies the tables to {want} on each node. Set it to {want}.")
     return err
+
+
+def for_cluster(p: Project, s: ClusterSettings) -> Project:
+    """Copy of the project as it is built for the cluster: the job copies the tables to
+    /tmp/<user> on every node, so flash.par must read them from there."""
+    q = copy.deepcopy(p)
+    if s.user and not q.output.cluster_table_dir.strip():
+        q.output.cluster_table_dir = f"/tmp/{s.user}"
+    return q
 
 
 def remote_script(p: Project, s: ClusterSettings, steps: Steps, run_name: str) -> str:
@@ -263,12 +274,46 @@ def remote_script(p: Project, s: ClusterSettings, steps: Steps, run_name: str) -
 
 
 # ---------------------------------------------------------------- ssh runner
+# Never let ssh ask for a password or a host key: there is no terminal to answer in
+# (on Windows the prompt would appear in the console window and the GUI would hang).
+FORCED_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
+
+
+def _ssh_exe(s: ClusterSettings) -> str:
+    exe = shlex.split(s.ssh_command, posix=os.name != "nt")[0]
+    return shutil.which(exe) or exe
+
+
 def ssh_argv(s: ClusterSettings, remote_cmd: str) -> list[str]:
-    argv = shlex.split(s.ssh_command) + shlex.split(s.ssh_options)
+    argv = (shlex.split(s.ssh_command, posix=os.name != "nt") + FORCED_OPTIONS
+            + shlex.split(s.ssh_options, posix=os.name != "nt"))
     if s.jump_host.strip():
-        argv += ["-J", s.jump_host.strip()]
+        # ProxyCommand instead of -J: options given with -o are not passed on to the
+        # jump connection by -J, so it could still hang on a password prompt there.
+        exe = _ssh_exe(s)
+        if " " in exe:
+            exe = f'"{exe}"'
+        argv += ["-o", f"ProxyCommand={exe} {' '.join(FORCED_OPTIONS)} -W %h:%p "
+                       f"{s.jump_host.strip()}"]
     argv += [s.target(), remote_cmd]
     return argv
+
+
+HINTS = [
+    ("Permission denied", "ssh could not log in without a password. Set up key login for the "
+     "jump host and the login node (see README, 'SSH keys on Windows')."),
+    ("Host key verification failed", "The host key is unknown or has changed. Connect once by "
+     "hand in a terminal (ssh <host>), check the fingerprint and answer 'yes'."),
+    ("REMOTE HOST IDENTIFICATION HAS CHANGED", "The stored host key does not match. Verify the "
+     "new fingerprint with your IT, then run: ssh-keygen -R <host>"),
+    ("Could not resolve hostname", "Host name not found: check login/jump host and network/VPN."),
+    ("timed out", "Connection timed out: check host names, VPN, or whether the jump host is needed."),
+    ("Connection refused", "The host refused the connection: check the host name and port."),
+]
+
+
+def explain(output: str) -> list[str]:
+    return [h for key, h in HINTS if key.lower() in output.lower()]
 
 
 def _stage_tar(p: Project, s: ClusterSettings) -> bytes:
@@ -297,15 +342,23 @@ def _run(argv, stdin: bytes | None, log: Callable[[str], None]) -> tuple[int, st
         log(f"ERROR: '{argv[0]}' not found. Install an OpenSSH client "
             "(on Windows: Settings > Optional features > OpenSSH Client).")
         return 127, ""
-    if stdin is not None:
-        proc.stdin.write(stdin)
-    proc.stdin.close()
+    try:
+        if stdin is not None:
+            proc.stdin.write(stdin)
+        proc.stdin.close()
+    except (BrokenPipeError, OSError):
+        pass                          # ssh ended early; its output says why
     lines = []
     for raw in proc.stdout:
         line = raw.decode(errors="replace").rstrip("\n")
         lines.append(line)
         log(line)
-    return proc.wait(), "\n".join(lines)
+    rc = proc.wait()
+    out = "\n".join(lines)
+    if rc != 0:
+        for h in explain(out):
+            log("HINT: " + h)
+    return rc, out
 
 
 def test_connection(s: ClusterSettings, log: Callable[[str], None]) -> bool:
@@ -316,6 +369,7 @@ def test_connection(s: ClusterSettings, log: Callable[[str], None]) -> bool:
 def run_workflow(p: Project, s: ClusterSettings, steps: Steps, run_name: str,
                  log: Callable[[str], None]) -> dict:
     """Run the workflow. Returns {"ok", "job_id", "run_dir"}."""
+    p = for_cluster(p, s)
     problems = p.validate() + check(p, s)
     if problems:
         for e in problems:

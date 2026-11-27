@@ -110,9 +110,39 @@ FLASH directory, container command, paths) are personal and live in
 `~/.flashgen/cluster.yaml`; the job settings are saved with the project.
 
 Requirements: an OpenSSH client and key-based login to the jump host and the
-login node (`ssh-copy-id`), because ssh runs with `BatchMode=yes` and cannot ask
-for a password. The job copies the tables to `/tmp/$USER` on every node, so the
-Output tab's "Table folder on the cluster" must be `/tmp/<user>`.
+login node (see below), because ssh runs with `BatchMode=yes` and cannot ask
+for a password. The job copies the tables to `/tmp/$USER` on every node, so for
+cluster runs flash.par reads them from `/tmp/<user>` (set automatically when the
+Output tab's "Table folder on the cluster" is empty).
+
+### SSH keys on Windows
+
+The GUI runs `ssh` without a terminal, so it cannot ask for a password and fails
+right away instead (BatchMode). Set up key login once, in PowerShell:
+
+```powershell
+# 1. create a key (press Enter for the default file; a passphrase is fine if you
+#    load the key into the ssh-agent service)
+ssh-keygen -t ed25519
+
+# 2. copy the public key to the jump host (asks for your password one last time)
+type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh lwegert@lxpool.gsi.de "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+
+# 3. same for the login node, through the jump host
+#    (skip if both hosts share the same home directory)
+type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh -J lwegert@lxpool.gsi.de lwegert@virgo4.hpc.gsi.de "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+
+# 4. check: this must print the host name without asking for a password
+ssh -o BatchMode=yes -J lwegert@lxpool.gsi.de lwegert@virgo4.hpc.gsi.de hostname
+```
+
+With a passphrase, start the agent once (as administrator:
+`Get-Service ssh-agent | Set-Service -StartupType Automatic; Start-Service ssh-agent`)
+and add the key with `ssh-add`. Host keys must already be known: connect once by
+hand to each host and answer `yes` after checking the fingerprint.
+
+If your site does not allow key login, the GUI cannot log in for you; use
+"Show commands" and run the script by hand instead.
 
 The build container command is run as `<command> bash -lc '<setup && make>'`.
 If you enter the container through a `~/.bashrc` alias (e.g. `pp-dask`), put

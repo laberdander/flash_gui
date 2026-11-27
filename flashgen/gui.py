@@ -1557,10 +1557,19 @@ class ClusterTab(W.QWidget):
 
     def _show_script(self):
         p, cs = self.project_getter(), self.settings()
+        if cs.user and not p.output.cluster_table_dir.strip():
+            self.log.clear()
+            self._log(f"# note: flash.par will read the tables from /tmp/{cs.user} "
+                      "(where the job copies them)")
+        else:
+            self.log.clear()
+        p = cluster.for_cluster(p, cs)
         problems = p.validate() + cluster.check(p, cs)
-        self.log.clear()
         for e in problems:
             self._log("⚠ " + e)
+        if not cs.container_command.strip():
+            self._log("⚠ No build container command set: setup + make run directly on the "
+                      "login node.")
         self._log("# 1) generated files + job scripts are sent as tar.gz to "
                   f"~/.flashgen_stage/{p.sim_name} with:")
         self._log("#    " + " ".join(cluster.ssh_argv(cs, "tar xzf - ...")))
@@ -1570,11 +1579,17 @@ class ClusterTab(W.QWidget):
     def _test(self):
         cs = self.settings()
         self.log.clear()
+        if not cs.login_host.strip():
+            self._log("✗ Set the login host first.")
+            return
+        self._log(f"Connecting to {cs.target()}"
+                  + (f" via {cs.jump_host}" if cs.jump_host.strip() else "") + " …")
         self._start(lambda log: cluster.test_connection(cs, log),
                     lambda ok: self._log("✓ connection works" if ok else "✗ connection failed"))
 
     def _run(self):
         p, cs, st = self.project_getter(), self.settings(), self.steps()
+        p = cluster.for_cluster(p, cs)
         problems = p.validate() + cluster.check(p, cs)
         if problems:
             W.QMessageBox.warning(self, "Cannot start", "\n".join(problems))
