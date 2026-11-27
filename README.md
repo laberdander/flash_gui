@@ -60,6 +60,24 @@ Where a material ends up:
 | Simulation_initBlock | background + regions in order, the last one wins |
 | flash.par | `ms_<name>...`, `eos_<name>...`, `op_<name>...`, start values, `plot_var` |
 
+### SESAME EOS tables
+
+Choose EOS table type `sesame` for a material (e.g. `aluminum_3717.ses`). flashgen then
+puts a patched `eos_tabReadSesameTables.F90` into the simulation folder; FLASH's setup
+uses it instead of its own reader. The Physics tab picks what happens to negative
+pressures/energies (cold, stretched matter) in the table:
+
+| mode | what it does | Al 3717 |
+|---|---|---|
+| `strict` | removes every temperature row up to the highest T with a negative P or E at any density | table starts at 5802 K; colder matter is clamped to that row |
+| `zero` | keeps every T > 0 row, sets negative P and E to 0 | keeps room temperature; tension becomes P = 0 |
+| `flash` | original FLASH 4.8 cut (for comparison) | cut at 580 K, 388 negative pressures remain |
+
+The mode (`sim_sesNegMode`) and the common grid size (`sim_sesGridPoints`, FLASH uses
+100, default here 300) are runtime parameters, so one flash4 build runs all three modes:
+change them in flash.par to compare. The reader also detects the number format of
+the file (E15.8 or E22.15) on its own.
+
 ## Laser
 
 - **Placement:** give the target point (grid coordinates) and an angle. 0° =
