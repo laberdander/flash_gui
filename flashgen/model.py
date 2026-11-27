@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import os
 import posixpath
 import re
 from dataclasses import dataclass, field
@@ -23,8 +24,18 @@ MATERIAL_NAME_RE = re.compile(r"^[a-z][a-z0-9]{0,3}$")
 GEOMETRIES = {1: ["cartesian", "spherical"], 2: ["cartesian", "cylindrical"]}
 SHAPES = {1: ["layer"], 2: ["layer", "rect", "circle"]}
 EOS_TYPES = ["eos_tab", "eos_gam"]
-TABLE_TYPES = ["ionmix4", "ionmix6", "propaceos"]          # opacity and EOS tables
+TABLE_TYPES = ["ionmix4", "ionmix6", "propaceos", "tops"]  # opacity and EOS tables
 EOS_TABLE_TYPES = TABLE_TYPES + ["sesame"]                 # SESAME only provides EOS
+# table type (FLASH SubType / FileType) from the file extension
+TABLE_TYPE_BY_EXT = {".cn4": "ionmix4", ".imx": "ionmix4", ".ionmix4": "ionmix4",
+                     ".cn6": "ionmix6", ".ionmix6": "ionmix6", ".prp": "propaceos",
+                     ".ses": "sesame", ".tops": "tops"}
+
+
+def table_type_from_file(fname: str) -> str | None:
+    """'al-imx-003.cn4' -> 'ionmix4', 'aluminum_3717.ses' -> 'sesame'; None if unknown."""
+    ext = os.path.splitext(fname.strip().lower())[1]
+    return TABLE_TYPE_BY_EXT.get(ext)
 # what the patched SESAME reader does with negative P/E (solid/tension region):
 #   strict = drop every T row up to the highest T with a negative entry at any density
 #   zero   = keep all T > 0 rows, set negative P and E to zero
@@ -54,8 +65,8 @@ class Material:
     gamma: float | None = None     # ms_<name>Gamma, only used for eos_gam
     rho: float = 2.7               # g/cm^3
     tele: float = 290.11375        # K
-    tion: float = 290.11375        # K
-    trad: float = 290.11375        # K
+    tion: float | None = None      # K, None = same as tele
+    trad: float | None = None      # K, None = same as tele
     eos_type: str = "eos_tab"
     eos_subtype: str = "ionmix4"
     eos_table: str = "al-imx-003.cn4"
@@ -66,6 +77,21 @@ class Material:
     op_filetype: str = "ionmix4"
     op_file: str = "al-imx-003.cn4"
     elements: list[Element] = field(default_factory=list)
+
+    def temp(self, q: str) -> float:
+        """Initial temperature 'tele', 'tion' or 'trad'; tion/trad default to tele."""
+        v = getattr(self, q)
+        return float(self.tele if v is None else v)
+
+    @property
+    def eos_kind(self) -> str:
+        """EOS table type, from the file extension if known, else eos_subtype."""
+        return table_type_from_file(self.eos_table) or self.eos_subtype
+
+    @property
+    def op_kind(self) -> str:
+        """Opacity table type, from the file extension if known, else op_filetype."""
+        return table_type_from_file(self.op_file) or self.op_filetype
 
     @property
     def cap(self) -> str:
@@ -395,7 +421,7 @@ class Project:
         raise KeyError(name)
 
     def uses_sesame(self) -> bool:
-        return any(m.eos_type == "eos_tab" and m.eos_subtype == "sesame" for m in self.materials)
+        return any(m.eos_type == "eos_tab" and m.eos_kind == "sesame" for m in self.materials)
 
     def table_path(self, fname: str) -> str:
         """Table file name as written into flash.par."""
@@ -453,8 +479,10 @@ class Project:
         for m in self.materials:
             if m.eos_type not in EOS_TYPES:
                 err.append(f"{m.name}: unknown EOS type '{m.eos_type}'.")
-            if m.eos_type == "eos_tab" and m.eos_subtype not in EOS_TABLE_TYPES:
-                err.append(f"{m.name}: unknown EOS table type '{m.eos_subtype}'.")
+            if m.eos_type == "eos_tab" and m.eos_kind not in EOS_TABLE_TYPES:
+                err.append(f"{m.name}: unknown EOS table type '{m.eos_kind}'.")
+            if m.use_opacity and m.op_kind == "sesame":
+                err.append(f"{m.name}: SESAME files have no opacities; pick another opacity file.")
             if m.eos_type == "eos_gam" and m.gamma is None:
                 err.append(f"{m.name}: eos_gam needs a gamma value.")
             if m.rho <= 0:

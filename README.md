@@ -41,7 +41,17 @@ Command line (no GUI):
 - **EOS/opacity files** are picked from a list: the files in the local table
   folder (Output tab) and, after "List cluster tables", the table store on the
   cluster (Cluster tab). Choosing an EOS table also sets the opacity file if it
-  was the same file before. You can still type any name.
+  was the same file before (not for SESAME, which has no opacities). You can
+  still type any name. The table type is detected from the extension:
+  `.cn4`/`.imx` → `ionmix4`, `.cn6`/`.ionmix6` → `ionmix6`, `.prp` → `propaceos`,
+  `.ses` → `sesame`, `.tops` → `tops`. Only other extensions need the type set
+  by hand ("Show advanced columns", which also shows Zmin and the opacity kinds).
+- **Numbers** are shown with two decimals (scientific for very small/large
+  values); the full value is kept and shown when you hover the cell.
+- **Temperatures:** only Te is shown. Tick "Set ion and radiation temperature
+  separately" to enter Ti and Trad; an empty cell means "same as Te".
+- **SESAME settings** (negative P/E mode, grid points) appear below the table
+  as soon as a material uses a `.ses` file, see "SESAME EOS tables".
 - **Library:** built-in entries plus your own. "Save selected to library"
   stores a material in `~/.flashgen/materials.yaml` (marked ★ in the list).
 - **Tables on the cluster:** in the Output tab, set "Table folder on the
@@ -64,8 +74,8 @@ Where a material ends up:
 
 Choose EOS table type `sesame` for a material (e.g. `aluminum_3717.ses`). flashgen then
 puts a patched `eos_tabReadSesameTables.F90` into the simulation folder; FLASH's setup
-uses it instead of its own reader. The Physics tab picks what happens to negative
-pressures/energies (cold, stretched matter) in the table:
+uses it instead of its own reader. The SESAME box in the Materials tab picks what
+happens to negative pressures/energies (cold, stretched matter) in the table:
 
 | mode | what it does | Al 3717 |
 |---|---|---|

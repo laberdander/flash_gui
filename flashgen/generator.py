@@ -118,7 +118,7 @@ def make_config(p: Project) -> str:
         a(f"PARAMETER sim_rho{c}  REAL {fnum(mat.rho)}")
         for q, txt in (("tele", "electron"), ("tion", "ion"), ("trad", "radiation")):
             a(f"D sim_{q}{c} Initial {mat.name} {txt} temperature")
-            a(f"PARAMETER sim_{q}{c} REAL {fnum(getattr(mat, q))}")
+            a(f"PARAMETER sim_{q}{c} REAL {fnum(mat.temp(q))}")
         a("")
     for i, r in enumerate(p.regions, 1):
         a(f"# Region {i}: {r.shape} of '{r.material}'" + (f" ({r.comment})" if r.comment else ""))
@@ -515,7 +515,7 @@ def make_par(p: Project) -> str:
             kv(f"op_{m.name}Absorb", m.op_absorb)
             kv(f"op_{m.name}Emiss", m.op_emiss)
             kv(f"op_{m.name}Trans", m.op_trans)
-            kv(f"op_{m.name}FileType", m.op_filetype)
+            kv(f"op_{m.name}FileType", m.op_kind)
             kv(f"op_{m.name}FileName", p.table_path(m.op_file))
 
     L += _banner("LASER PARAMETERS")
@@ -638,8 +638,8 @@ def make_par(p: Project) -> str:
         m.update_from_elements()
         kv(f"sim_rho{c}", float(m.rho))
         kv(f"sim_tele{c}", float(m.tele))
-        kv(f"sim_tion{c}", float(m.tion))
-        kv(f"sim_trad{c}", float(m.trad))
+        kv(f"sim_tion{c}", m.temp("tion"))
+        kv(f"sim_trad{c}", m.temp("trad"))
         kv(f"ms_{m.name}A", float(m.A))
         kv(f"ms_{m.name}Z", float(m.Z))
         if m.Zmin is not None:
@@ -656,7 +656,7 @@ def make_par(p: Project) -> str:
             kv(f"ms_{m.name}Gamma", float(m.gamma))
         kv(f"eos_{m.name}EosType", m.eos_type)
         if m.eos_type == "eos_tab":
-            kv(f"eos_{m.name}SubType", m.eos_subtype)
+            kv(f"eos_{m.name}SubType", m.eos_kind)
             kv(f"eos_{m.name}TableFile", p.table_path(m.eos_table))
 
     L += _banner("TIME PARAMETERS")
