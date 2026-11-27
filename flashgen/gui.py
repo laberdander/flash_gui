@@ -1414,6 +1414,10 @@ class ClusterTab(W.QWidget):
         add("flash_dir", "FLASH directory", "~/FLASH4.8")
         add("container_command", "Build container command",
             "runs: <this> bash -lc '<setup && make>'; empty = no container")
+        preset = W.QPushButton("Use GSI container (pp-dask)")
+        preset.setToolTip(cluster.GSI_CONTAINER)
+        preset.clicked.connect(self._gsi_container)
+        cf.addRow("", preset)
         add("run_base", "Run folder base", "/lustre/phx/<user>")
         add("table_store", "Table store on cluster", "folder with the .cn4 tables")
         add("run_image", "Run container image (.sif)")
@@ -1450,44 +1454,72 @@ class ClusterTab(W.QWidget):
             w.valueChanged.connect(lambda *_: self.changed.emit())
         right.addWidget(job)
 
-        stp = W.QGroupBox("Steps")
-        sl = W.QVBoxLayout(stp)
-        self.c_upload = W.QCheckBox("1  Upload setup to FLASH/source/Simulation/SimulationMain")
-        self.c_build = W.QCheckBox("2  Build in the container (setup + make)")
-        self.c_prepare = W.QCheckBox("3  Create run folder (flash4, flash.par, tables, job scripts)")
-        self.c_submit = W.QCheckBox("4  Submit with submit.sh")
-        for c in (self.c_upload, self.c_build, self.c_prepare, self.c_submit):
-            c.setChecked(True)
-            sl.addWidget(c)
-        rn = W.QHBoxLayout()
-        rn.addWidget(W.QLabel("Run folder name"))
+        stp = W.QGroupBox("Run")
+        sl = W.QFormLayout(stp)
+        self.tables_loc = W.QComboBox()
+        self.tables_loc.addItem("Run folder (where flash4 starts in the container)", "run_dir")
+        self.tables_loc.addItem("/tmp/<user> on every node (flash-initialize.sh)", "node_tmp")
+        self.tables_loc.currentIndexChanged.connect(lambda *_: self.changed.emit())
+        sl.addRow("EOS/opacity tables", self.tables_loc)
         self.run_name = W.QLineEdit()
         self.run_name.setPlaceholderText("automatic: <simulation>_<date>_<time>")
-        rn.addWidget(self.run_name)
-        sl.addLayout(rn)
+        sl.addRow("Run folder name", self.run_name)
         right.addWidget(stp)
         cols.addLayout(right, 2)
         v.addLayout(cols)
 
         btns = W.QHBoxLayout()
         self.b_test = W.QPushButton("Test connection")
-        self.b_script = W.QPushButton("Show commands")
-        self.b_run = W.QPushButton("Build && submit")
+        self.b_plan = W.QPushButton("Prepare steps")
+        self.b_plan.setToolTip("Build the list of commands from the current project")
+        self.b_one = W.QPushButton("Run selected step")
+        self.b_next = W.QPushButton("Run next step")
+        self.b_all = W.QPushButton("Run all checked steps")
         self.b_status = W.QPushButton("Job status")
-        self.b_run.setMinimumHeight(32)
-        for b in (self.b_test, self.b_script, self.b_status):
+        self.b_all.setMinimumHeight(32)
+        for b in (self.b_test, self.b_plan, self.b_status):
             btns.addWidget(b)
         btns.addStretch()
-        btns.addWidget(self.b_run)
+        for b in (self.b_one, self.b_next, self.b_all):
+            btns.addWidget(b)
         v.addLayout(btns)
+
+        split = W.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        self.step_list = W.QListWidget()
+        self.step_list.setMinimumWidth(340)
+        split.addWidget(self.step_list)
+        mono = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont)
+        sv = W.QWidget()
+        svl = W.QVBoxLayout(sv)
+        svl.setContentsMargins(0, 0, 0, 0)
+        self.script_label = W.QLabel("Commands of the selected step (editable, run on the "
+                                     "login node with ssh … bash -s)")
+        self.script_label.setWordWrap(True)
+        svl.addWidget(self.script_label)
+        self.script = W.QPlainTextEdit()
+        self.script.setFont(mono)
+        svl.addWidget(self.script)
+        split.addWidget(sv)
+        split.setSizes([340, 560])
         self.log = W.QPlainTextEdit()
         self.log.setReadOnly(True)
-        self.log.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
-        self.log.setMinimumHeight(220)
-        v.addWidget(self.log, 1)
+        self.log.setFont(mono)
+        vs = W.QSplitter(QtCore.Qt.Orientation.Vertical)
+        vs.addWidget(split)
+        vs.addWidget(self.log)
+        vs.setMinimumHeight(320)
+        v.addWidget(vs, 1)
+        self._plan: list = []
+        self._plan_p = None
+        self._plan_cs = None
+        self._plan_name = ""
+        self.step_list.currentRowChanged.connect(self._show_step)
+        self.script.textChanged.connect(self._script_edited)
         self.b_test.clicked.connect(self._test)
-        self.b_script.clicked.connect(self._show_script)
-        self.b_run.clicked.connect(self._run)
+        self.b_plan.clicked.connect(self._prepare)
+        self.b_one.clicked.connect(lambda: self._run_steps("selected"))
+        self.b_next.clicked.connect(lambda: self._run_steps("next"))
+        self.b_all.clicked.connect(lambda: self._run_steps("all"))
         self.b_status.clicked.connect(self._status)
         self._load_settings()
 
@@ -1514,9 +1546,9 @@ class ClusterTab(W.QWidget):
         except OSError as e:
             self._log(f"Could not save settings: {e}")
 
-    def steps(self) -> "cluster.Steps":
-        return cluster.Steps(self.c_upload.isChecked(), self.c_build.isChecked(),
-                             self.c_prepare.isChecked(), self.c_submit.isChecked())
+    def _gsi_container(self):
+        self.s["container_command"].setText(cluster.GSI_CONTAINER)
+        self._save_settings()
 
     # project ----------------------------------------------------------
     def load(self, p: Project):
@@ -1527,12 +1559,17 @@ class ClusterTab(W.QWidget):
         self.j_part.setText(j.partition)
         self.j_time.setText(j.time)
         self.j_name.setText(j.job_name)
+        i = self.tables_loc.findData(j.tables_location)
+        self.tables_loc.blockSignals(True)
+        self.tables_loc.setCurrentIndex(max(i, 0))
+        self.tables_loc.blockSignals(False)
 
     def store(self, p: Project):
         j = p.job
         j.ntasks, j.ranks_per_node = self.j_ntasks.value(), self.j_rpn.value()
         j.mem_per_cpu, j.partition = self.j_mem.text().strip(), self.j_part.text().strip()
         j.time, j.job_name = self.j_time.text().strip(), self.j_name.text().strip()
+        j.tables_location = self.tables_loc.currentData() or "run_dir"
 
     # actions ----------------------------------------------------------
     def _log(self, text):
@@ -1540,8 +1577,10 @@ class ClusterTab(W.QWidget):
         self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
 
     def _busy(self, busy):
-        for b in (self.b_test, self.b_run, self.b_status):
+        for b in (self.b_test, self.b_plan, self.b_one, self.b_next, self.b_all,
+                  self.b_status):
             b.setEnabled(not busy)
+        self.script.setReadOnly(busy)
 
     def _start(self, fn, done=None):
         if self.worker is not None and self.worker.isRunning():
@@ -1555,26 +1594,125 @@ class ClusterTab(W.QWidget):
     def _run_name(self, p):
         return self.run_name.text().strip() or cluster.default_run_name(p)
 
-    def _show_script(self):
+    ICONS = {"": "○", "running": "✱", "ok": "✓", "failed": "✗", "skipped": "–"}
+
+    def _prepare(self) -> bool:
+        """Build the step list from the current project and settings."""
         p, cs = self.project_getter(), self.settings()
-        if cs.user and not p.output.cluster_table_dir.strip():
-            self.log.clear()
-            self._log(f"# note: flash.par will read the tables from /tmp/{cs.user} "
-                      "(where the job copies them)")
-        else:
-            self.log.clear()
         p = cluster.for_cluster(p, cs)
+        self.log.clear()
         problems = p.validate() + cluster.check(p, cs)
         for e in problems:
             self._log("⚠ " + e)
         if not cs.container_command.strip():
-            self._log("⚠ No build container command set: setup + make run directly on the "
-                      "login node.")
-        self._log("# 1) generated files + job scripts are sent as tar.gz to "
-                  f"~/.flashgen_stage/{p.sim_name} with:")
-        self._log("#    " + " ".join(cluster.ssh_argv(cs, "tar xzf - ...")))
-        self._log("# 2) then this script runs on the login node via ssh ... bash -s:\n")
-        self._log(cluster.remote_script(p, cs, self.steps(), self._run_name(p)))
+            self._log("⚠ No build container command: setup + make run directly on the login "
+                      "node. Click “Use GSI container (pp-dask)” to build in the container.")
+        self._plan_p, self._plan_cs = p, cs
+        self._plan_name = self._run_name(p)
+        self._plan = cluster.plan(p, cs, self._plan_name)
+        self.step_list.blockSignals(True)
+        self.step_list.clear()
+        for i, st in enumerate(self._plan, 1):
+            it = W.QListWidgetItem()
+            it.setFlags(it.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(QtCore.Qt.CheckState.Checked)
+            self.step_list.addItem(it)
+        self.step_list.blockSignals(False)
+        self._refresh_items()
+        self.step_list.setCurrentRow(0)
+        self._log(f"Prepared {len(self._plan)} steps for run folder "
+                  f"{cs.expand(cs.run_base).rstrip('/')}/{self._plan_name}. Select a step to "
+                  "see and edit its commands, then run them one by one or all at once.")
+        return not problems
+
+    def _refresh_items(self):
+        for i, st in enumerate(self._plan):
+            it = self.step_list.item(i)
+            if it is not None:
+                it.setText(f"{self.ICONS.get(st.status, '?')}  {i + 1}. {st.title}")
+
+    def _show_step(self, row):
+        self.script.blockSignals(True)
+        if 0 <= row < len(self._plan):
+            st = self._plan[row]
+            self.script.setPlainText(st.script)
+            self.script_label.setText(
+                f"Step {row + 1}: {st.title}. "
+                + ("Runs on the login node with the generated files as tar.gz on stdin."
+                   if st.upload else "Runs on the login node with ssh … bash -s (editable).")
+                + f"  Run folder name: {self._plan_name}")
+        else:
+            self.script.setPlainText("")
+        self.script.blockSignals(False)
+
+    def _script_edited(self):
+        row = self.step_list.currentRow()
+        if 0 <= row < len(self._plan):
+            self._plan[row].script = self.script.toPlainText()
+
+    def _checked(self, i) -> bool:
+        it = self.step_list.item(i)
+        return it is not None and it.checkState() == QtCore.Qt.CheckState.Checked
+
+    def _run_steps(self, mode: str):
+        if not self._plan and not self._prepare():
+            return
+        if not self._plan:
+            return
+        n = len(self._plan)
+        if mode == "selected":
+            idx = [self.step_list.currentRow()] if 0 <= self.step_list.currentRow() < n else []
+        else:
+            pending = [i for i in range(n) if self._checked(i) and self._plan[i].status != "ok"]
+            idx = pending[:1] if mode == "next" else pending
+        if not idx:
+            self._log("Nothing to run: all checked steps are done. Click “Prepare steps” "
+                      "for a new run.")
+            return
+        problems = cluster.check(self._plan_p, self._plan_cs)
+        if problems:
+            W.QMessageBox.warning(self, "Cannot start", "\n".join(problems))
+            return
+        p, cs = self._plan_p, self._plan_cs
+        if any(self._plan[i].key == "submit" for i in idx) and W.QMessageBox.question(
+                self, "Submit job",
+                f"Submit {p.sim_name} with {p.job.ntasks} ranks on '{p.job.partition}' "
+                f"for {p.job.time}?\nRun folder: {cs.expand(cs.run_base).rstrip('/')}/"
+                f"{self._plan_name}") != W.QMessageBox.StandardButton.Yes:
+            return
+        steps = [self._plan[i] for i in idx]
+
+        def work(log):
+            job = None
+            for st in steps:
+                st.status = "running"
+                r = cluster.run_step(st, p, cs, log)
+                job = r["job_id"] or job
+                if not r["ok"]:
+                    return {"ok": False, "job_id": job}
+            return {"ok": True, "job_id": job}
+
+        def done(res):
+            self._refresh_items()
+            if not res:
+                return
+            if res.get("job_id"):
+                self.last_job = res["job_id"]
+                self._log(f"\n✓ submitted: job {res['job_id']}")
+            elif res.get("ok"):
+                rest = [i for i in range(n) if self._checked(i) and self._plan[i].status != "ok"]
+                self._log("\n✓ step done." + (f" Next: {rest[0] + 1}. {self._plan[rest[0]].title}"
+                                               if rest else " All checked steps are done."))
+                if mode != "selected" and rest:
+                    self.step_list.setCurrentRow(rest[0])
+            else:
+                self._log("\n✗ step failed, see the log above. You can edit its commands and "
+                          "run it again.")
+
+        for st in steps:
+            st.status = "running" if st is steps[0] else st.status
+        self._refresh_items()
+        self._start(work, done)
 
     def _test(self):
         cs = self.settings()
@@ -1586,35 +1724,6 @@ class ClusterTab(W.QWidget):
                   + (f" via {cs.jump_host}" if cs.jump_host.strip() else "") + " …")
         self._start(lambda log: cluster.test_connection(cs, log),
                     lambda ok: self._log("✓ connection works" if ok else "✗ connection failed"))
-
-    def _run(self):
-        p, cs, st = self.project_getter(), self.settings(), self.steps()
-        p = cluster.for_cluster(p, cs)
-        problems = p.validate() + cluster.check(p, cs)
-        if problems:
-            W.QMessageBox.warning(self, "Cannot start", "\n".join(problems))
-            return
-        name = self._run_name(p)
-        if st.submit and W.QMessageBox.question(
-                self, "Submit job",
-                f"Build {p.sim_name} and submit {p.job.ntasks} ranks on '{p.job.partition}' "
-                f"for {p.job.time}?\nRun folder: {cs.expand(cs.run_base).rstrip('/')}/{name}"
-        ) != W.QMessageBox.StandardButton.Yes:
-            return
-        self.log.clear()
-
-        def done(res):
-            if not res:
-                return
-            if res.get("job_id"):
-                self.last_job = res["job_id"]
-                self._log(f"\n✓ submitted: job {res['job_id']} in {res['run_dir']}")
-            elif res.get("ok"):
-                self._log(f"\n✓ finished. Run folder: {res.get('run_dir')}")
-            else:
-                self._log("\n✗ stopped, see the log above.")
-
-        self._start(lambda log: cluster.run_workflow(p, cs, st, name, log), done)
 
     def _status(self):
         jid, ok = W.QInputDialog.getText(self, "Job status", "Job ID:", text=self.last_job)

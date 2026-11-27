@@ -216,6 +216,7 @@ output:
   plot_materials: true
   tables_dir: ''
   cluster_table_dir: ''
+  copy_datafiles: true
 job:
   ntasks: 48
   ranks_per_node: 24
@@ -223,4 +224,5 @@ job:
   partition: debug
   time: 0-00:10:00
   job_name: ''
+  tables_location: run_dir
 extra_par: {}

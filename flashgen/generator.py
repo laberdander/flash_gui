@@ -97,9 +97,11 @@ def make_config(p: Project) -> str:
     if p.output.cluster_table_dir.strip():
         a(f"# EOS/opacity tables are read from {p.output.cluster_table_dir.strip()} on the")
         a("# cluster (see flash.par), so no DATAFILES are copied.")
-    else:
+    elif p.output.copy_datafiles:
         for f in table_files(p):
             a(f"DATAFILES {f}")
+    else:
+        a("# EOS/opacity tables are provided separately (not via DATAFILES).")
     a("")
     a("##########################")
     a("#                        #")

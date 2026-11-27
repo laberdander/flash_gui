@@ -309,6 +309,9 @@ class Output:
     # folder holding the tables ON THE CLUSTER, e.g. /tmp/lwegert. If set, flash.par
     # refers to the tables by this absolute path and Config gets no DATAFILES.
     cluster_table_dir: str = ""
+    # write DATAFILES lines into Config (setup then copies the tables from the simulation
+    # folder); switched off for cluster builds, where the tables come from the table store
+    copy_datafiles: bool = True
 
 
 @dataclass
@@ -320,6 +323,9 @@ class Job:
     partition: str = "debug"      # submit.sh -q
     time: str = "0-00:10:00"      # sbatch --time
     job_name: str = ""            # empty: simulation name
+    # where flash4 reads the EOS/opacity tables: "run_dir" = copied into the run folder
+    # (flash.par names them without a path), "node_tmp" = copied to /tmp/<user> on each node
+    tables_location: str = "run_dir"
 
 
 @dataclass

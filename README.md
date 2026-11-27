@@ -94,26 +94,38 @@ material or region needs a new `setup` + `make`.
 The GUI can do the whole cluster part for you, over `ssh` (through a jump host if
 needed):
 
-1. **Upload** the generated setup to
+1. **Upload** the generated files and job scripts, then copy the setup to
    `<FLASH>/source/Simulation/SimulationMain/<simulation>/`
-2. **Build** inside the build container: `./setup … -objdir=obj_<simulation>`
-   and `make`
+2. **Build** inside the build container: `./setup … -objdir=obj_<simulation>`,
+   then `make`
 3. **Run folder**: create `<run base>/<simulation>_<date>_<time>/` on lustre with
-   `flash4`, `flash.par`, the EOS/opacity tables (from the table store on the
-   cluster, or from the local table folder) and the job scripts `submit.sh`,
-   `run-file.sh`, `execute.sh`, `flash-initialize.sh`, `flash-finalize.sh`
-4. **Submit** with `./submit.sh -c <ranks> -r <ranks per node> -m <mem> -q <queue>`
+   `flash4`, `flash.par` and the job scripts `submit.sh`, `run-file.sh`,
+   `execute.sh`
+4. **Tables**: copy the EOS/opacity tables into the run folder (from the local
+   table folder if it has them, otherwise from the table store on the cluster)
+5. **Submit** with `./submit.sh -c <ranks> -r <ranks per node> -m <mem> -q <queue>`
 
-Every step can be switched off. "Show commands" prints exactly what will run,
-"Job status" runs `squeue`/`sacct` for the job. Connection settings (hosts, user,
-FLASH directory, container command, paths) are personal and live in
-`~/.flashgen/cluster.yaml`; the job settings are saved with the project.
+Click **Prepare steps** to get the list of steps. Select a step to see its
+commands; you can edit them before running. Then use **Run next step** to click
+through them one at a time, **Run selected step** to (re)run one step, or
+**Run all checked steps**. Each step shows ○ (not run), ✓ (done) or ✗ (failed);
+a failed step can be fixed and run again. "Job status" runs `squeue`/`sacct`.
+
+Connection settings (hosts, user, FLASH directory, container command, paths) are
+personal and live in `~/.flashgen/cluster.yaml`; the job settings are saved with
+the project. The button **Use GSI container (pp-dask)** fills in the command
+behind the `pp-dask` alias:
+`singularity exec -B /usr/lib64/slurm -B /etc/slurm -B /var/run/munge -B /var/spool/slurm -B /var/lib/sss/pipes -B /cvmfs -B /lustre /cvmfs/phelix.gsi.de/sifs/cpu/dev/rlx9_ompi_ucx_flash.sif`.
+
+**Where the tables go.** By default the tables are copied into the run folder,
+where `flash4` is started inside the container, and flash.par names them
+without a path. Alternatively ("EOS/opacity tables" → `/tmp/<user> on every
+node`) the job copies them to `/tmp/$USER` on each node with
+`flash-initialize.sh` / `flash-finalize.sh`, and flash.par points there.
 
 Requirements: an OpenSSH client and key-based login to the jump host and the
 login node (see below), because ssh runs with `BatchMode=yes` and cannot ask
-for a password. The job copies the tables to `/tmp/$USER` on every node, so for
-cluster runs flash.par reads them from `/tmp/<user>` (set automatically when the
-Output tab's "Table folder on the cluster" is empty).
+for a password.
 
 ### SSH keys on Windows
 
@@ -142,7 +154,7 @@ and add the key with `ssh-add`. Host keys must already be known: connect once by
 hand to each host and answer `yes` after checking the fingerprint.
 
 If your site does not allow key login, the GUI cannot log in for you; use
-"Show commands" and run the script by hand instead.
+"Prepare steps" and copy the commands of each step into your own terminal.
 
 The build container command is run as `<command> bash -lc '<setup && make>'`.
 If you enter the container through a `~/.bashrc` alias (e.g. `pp-dask`), put

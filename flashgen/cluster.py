@@ -1,15 +1,17 @@
 """Build a FLASH setup on the cluster and submit it with Slurm.
 
-Workflow (each step can be switched off):
+The workflow is a list of small steps (see plan()); each one is a short bash script
+that runs on the login node, so they can be run one by one or all at once:
 
-  1. upload   generated simulation folder -> <flash_dir>/source/Simulation/SimulationMain/<sim>/
-  2. build    inside the build container: ./setup ... -objdir=obj_<sim> && make
-  3. prepare  new run folder <run_base>/<run_name>/ with flash4, flash.par, the EOS/opacity
-              tables and the job scripts (submit.sh, run-file.sh, execute.sh,
-              flash-initialize.sh, flash-finalize.sh)
-  4. submit   cd <run folder> && ./submit.sh -c ... -r ... -m ... -q ...
+  stage       upload generated files + job scripts (tar over ssh) to ~/.flashgen_stage/<sim>
+  copy_setup  -> <flash_dir>/source/Simulation/SimulationMain/<sim>/
+  setup       inside the build container: ./setup ... -objdir=obj_<sim>
+  make        inside the build container: make -j N
+  run_folder  new run folder <run_base>/<run_name>/ with flash4, flash.par and job scripts
+  tables      EOS/opacity tables into the run folder
+  submit      cd <run folder> && ./submit.sh -c ... -r ... -m ... -q ...
 
-Everything runs over plain `ssh` (with -J for the jump host), so the keys / agent /
+Everything runs over plain `ssh` (ProxyCommand for the jump host), so the keys / agent /
 ~/.ssh/config of the user are used. Connection settings are personal and stored in
 ~/.flashgen/cluster.yaml; job settings (cores, queue, time) belong to the project.
 """
@@ -24,7 +26,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable
 
@@ -34,6 +36,11 @@ from .generator import generate, setup_command, table_files
 from .model import Project, _from_plain, _to_plain
 
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".flashgen", "cluster.yaml")
+
+FLASH_IMAGE = "/cvmfs/phelix.gsi.de/sifs/cpu/dev/rlx9_ompi_ucx_flash.sif"
+# what the alias `pp-dask` (~/.bashrc on the GSI cluster) runs, without its final `bash -l`
+GSI_CONTAINER = ("singularity exec -B /usr/lib64/slurm -B /etc/slurm -B /var/run/munge "
+                 "-B /var/spool/slurm -B /var/lib/sss/pipes -B /cvmfs -B /lustre " + FLASH_IMAGE)
 
 
 @dataclass
@@ -46,15 +53,15 @@ class ClusterSettings:
     ssh_command: str = "ssh"
     # build
     flash_dir: str = "~/FLASH4.8"    # FLASH installation on the cluster
-    # command that runs its argument inside the build container. The script is
-    # appended as:  <container_command> bash -lc '<build script>'
-    # Leave empty to build without a container.
-    container_command: str = ""
+    # command that runs its argument inside the build container. The build command is
+    # appended as:  <container_command> bash -lc '<setup or make>'
+    # Empty: build without a container.
+    container_command: str = GSI_CONTAINER
     make_jobs: int = 8
     # run
-    run_base: str = "/lustre/phx/USER"          # personal lustre folder
+    run_base: str = "/lustre/phx/USER"            # personal lustre folder
     table_store: str = "/lustre/phx/USER/tables"  # where the EOS/opacity tables live
-    run_image: str = "/cvmfs/phelix.gsi.de/sifs/cpu/dev/rlx9_ompi_ucx_flash.sif"
+    run_image: str = FLASH_IMAGE
     bind_paths: str = "/lustre/phx/USER,/cvmfs"
     mail: str = ""                   # Slurm --mail-user (empty: no mail)
 
@@ -80,6 +87,7 @@ class ClusterSettings:
 
 @dataclass
 class Steps:
+    """Switch whole groups of steps on/off."""
     upload: bool = True
     build: bool = True
     prepare: bool = True
@@ -87,8 +95,13 @@ class Steps:
 
 
 # ---------------------------------------------------------------- job scripts
+def tables_on_node(p: Project) -> bool:
+    return p.job.tables_location == "node_tmp"
+
+
 def job_scripts(p: Project, s: ClusterSettings) -> dict[str, str]:
-    """The five job scripts, modelled on the user's own ones."""
+    """Job scripts, modelled on the user's own ones. flash-initialize/finalize.sh are only
+    written (and called) when the tables go to /tmp/$USER on every node."""
     j = p.job
     tables = [os.path.basename(t) for t in table_files(p)]
     mail = (f"--mail-type ALL --mail-user {s.mail} " if s.mail else "")
@@ -123,6 +136,7 @@ sbatch --ntasks $CLIENT --ntasks-per-node $RANK --no-requeue --job-name {j.job_n
   --mem-per-cpu $MEMORY {mail}--time {j.time} --partition=$QUEUE \\
   -D . -o %j.out.log -e %j.err.log ./run-file.sh
 """
+    node = tables_on_node(p)
     run_file = f"""#!/bin/bash
 set -x
 
@@ -133,10 +147,14 @@ export APPTAINER_BINDPATH={s.expand(s.bind_paths)}
 export APPTAINER_SHARENS=true
 export APPTAINER_CONFIGDIR=/tmp/$USER
 
-srun --export=ALL ./flash-initialize.sh
-srun --export=ALL singularity exec $CONT ./execute.sh
-srun --export=ALL ./flash-finalize.sh
 """
+    if node:
+        run_file += ("srun --export=ALL ./flash-initialize.sh\n"
+                     "srun --export=ALL singularity exec $CONT ./execute.sh\n"
+                     "srun --export=ALL ./flash-finalize.sh\n")
+    else:
+        run_file += ("# flash4 reads the EOS/opacity tables from this run folder (see flash.par)\n"
+                     "srun --export=ALL singularity exec $CONT ./execute.sh\n")
     execute = """export LD_PRELOAD=/usr/local/lib/libdarshan.so:/usr/local/lib/libhdf5_hl.so:/usr/local/lib/libhdf5_hl_fortran.so:/usr/local/lib/libhdf5.so
 
 # Darshan
@@ -144,47 +162,40 @@ srun --export=ALL ./flash-finalize.sh
 
 ./flash4
 """
-    tlist = " ".join(tables)
-    init = f"""#!/bin/bash
+    out = {"submit.sh": submit, "run-file.sh": run_file, "execute.sh": execute}
+    if node:
+        tlist = " ".join(tables)
+        out["flash-initialize.sh"] = f"""#!/bin/bash
 
 myhost=`hostname`
-
-# Submit directory
 FLASH_DIR=$SLURM_SUBMIT_DIR
-
-# Local scratch directory on the node (flash.par reads the tables from here)
-FLASH_TMP="/tmp/$USER/"
+FLASH_TMP="/tmp/$USER"
 
 # Copy the EOS/opacity tables of this run to /tmp, once per node
 if  [ "$SLURM_LOCALID" -eq "0" ]; then
-    mkdir -p $FLASH_TMP
+    mkdir -p "$FLASH_TMP"
     for f in {tlist}; do
-        cp $FLASH_DIR/$f $FLASH_TMP
+        cp "$FLASH_DIR/$f" "$FLASH_TMP/"
     done
-    echo `hostname`
-    ls $FLASH_TMP
     echo " Flash table files copied on " $myhost " node: " $SLURM_NODEID " local_id: " $SLURM_LOCALID
 fi
 """
-    fin = f"""#!/bin/bash
+        out["flash-finalize.sh"] = f"""#!/bin/bash
 
 myhost=`hostname`
-
-# Local scratch directory on the node
-FLASH_TMP="/tmp/$USER/"
+FLASH_TMP="/tmp/$USER"
 
 if  [ "$SLURM_LOCALID" -eq "0" ]; then
     for f in {tlist}; do
-        rm -f $FLASH_TMP/$f
+        rm -f "${{FLASH_TMP:?}}/${{f:?}}"
     done
-    echo " Flash table files removed on " $myhost " at location: " $FLASH_TMP " node: " $SLURM_NODEID " local_id: " $SLURM_LOCALID
+    echo " Flash table files removed on " $myhost " node: " $SLURM_NODEID " local_id: " $SLURM_LOCALID
 fi
 """
-    return {"submit.sh": submit, "run-file.sh": run_file, "execute.sh": execute,
-            "flash-initialize.sh": init, "flash-finalize.sh": fin}
+    return out
 
 
-# ---------------------------------------------------------------- remote script
+# ---------------------------------------------------------------- plan
 def default_run_name(p: Project) -> str:
     return f"{p.sim_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
 
@@ -198,79 +209,98 @@ def check(p: Project, s: ClusterSettings) -> list[str]:
         err.append("Cluster: no FLASH directory set.")
     if "USER" in s.expand(s.run_base) or "USER" in s.expand(s.table_store):
         err.append("Cluster: set your user name (paths still contain 'USER').")
-    want = f"/tmp/{s.user}" if s.user else ""
-    have = p.output.cluster_table_dir.rstrip("/")
-    if table_files(p) and want and have and have != want:
-        err.append(f"Output tab: 'Table folder on the cluster' is '{have or '(empty)'}', but the "
-                   f"job copies the tables to {want} on each node. Set it to {want}.")
     return err
 
 
 def for_cluster(p: Project, s: ClusterSettings) -> Project:
-    """Copy of the project as it is built for the cluster: the job copies the tables to
-    /tmp/<user> on every node, so flash.par must read them from there."""
+    """Copy of the project as it is built for the cluster.
+
+    tables_location "run_dir" (default): the tables are copied into the run folder, where
+    flash4 is started inside the container, and flash.par names them without a path.
+    "node_tmp": flash-initialize.sh copies them to /tmp/<user> on every node."""
     q = copy.deepcopy(p)
-    if s.user and not q.output.cluster_table_dir.strip():
-        q.output.cluster_table_dir = f"/tmp/{s.user}"
+    if tables_on_node(q):
+        q.output.cluster_table_dir = f"/tmp/{s.user}" if s.user else "/tmp"
+    else:
+        q.output.cluster_table_dir = ""
+    q.output.copy_datafiles = False      # the tables come from the table store, not setup
     return q
 
 
-def remote_script(p: Project, s: ClusterSettings, steps: Steps, run_name: str) -> str:
-    """Bash script that runs on the login node (stdin of ssh ... bash -s)."""
+GROUPS = {"stage": "upload", "copy_setup": "upload", "setup": "build", "make": "build",
+          "run_folder": "prepare", "tables": "prepare", "submit": "submit"}
+
+
+@dataclass
+class RemoteStep:
+    key: str
+    title: str
+    script: str               # bash that runs on the login node (ssh … bash -s)
+    upload: bool = False      # True: stdin is the staged tar.gz and script is one command
+    enabled: bool = True
+    status: str = ""          # "", "running", "ok", "failed"
+
+
+def plan(p: Project, s: ClusterSettings, run_name: str) -> list[RemoteStep]:
+    """The workflow as single steps. p must already be for_cluster(p, s)."""
     q = shlex.quote
     sim = p.sim_name
-    flash_dir = s.flash_dir
     objdir = f"obj_{sim}"
     run_dir = f"{s.expand(s.run_base).rstrip('/')}/{run_name}"
-    stage = "$HOME/.flashgen_stage/" + sim
+    stage = f'"${{HOME:?}}/.flashgen_stage/{sim}"'
     tables = [os.path.basename(t) for t in table_files(p)]
     j = p.job
-    L = ["set -euo pipefail",
-         'step() { echo; echo "=== [flashgen] $*"; }',
-         f"FLASH_DIR={flash_dir}",          # unquoted on purpose: allow ~ and $HOME
-         f"STAGE={stage}",
-         f"RUN_DIR={q(run_dir)}",
-         f"OBJ={q(objdir)}"]
-    if steps.upload:
-        L += ["step upload: copy generated setup to $FLASH_DIR/source/Simulation/SimulationMain",
-              f"SIMDIR=$FLASH_DIR/source/Simulation/SimulationMain/{sim}",
-              "mkdir -p \"$SIMDIR\"",
-              "cp \"$STAGE\"/setup/* \"$SIMDIR\"/",
-              "ls -l \"$SIMDIR\""]
-    if steps.build:
-        build = " && ".join([
-            "set -e",
-            f"cd {flash_dir}",
-            f"{setup_command(p)} -objdir={objdir}",
-            f"cd {objdir}",
-            f"make -j {int(s.make_jobs)}",
-            "ls -l flash4"])
-        L += ["step build: setup + make" + (" in container" if s.container_command else ""),
-              "cd \"$FLASH_DIR\""]
-        # </dev/null: the container must not read the rest of this script from stdin
+    pre = "\n".join(["set -euo pipefail",
+                     f"FLASH_DIR={s.flash_dir}",     # unquoted on purpose: allow ~ and $HOME
+                     f"STAGE=$HOME/.flashgen_stage/{sim}",
+                     f"RUN_DIR={q(run_dir)}",
+                     f"OBJ={q(objdir)}"]) + "\n"
+
+    def in_container(cmd: str) -> str:
+        # </dev/null: the container must not read the rest of the script from stdin
         if s.container_command.strip():
-            L.append(f"{s.container_command} bash -lc {q(build)} </dev/null")
-        else:
-            L.append(f"bash -lc {q(build)} </dev/null")
-        L.append("test -x \"$FLASH_DIR/$OBJ/flash4\" || { echo 'flash4 was not built'; exit 1; }")
-    if steps.prepare:
-        L += ["step prepare: run folder $RUN_DIR",
-              "mkdir -p \"$RUN_DIR\"",
-              "cp \"$FLASH_DIR/$OBJ/flash4\" \"$RUN_DIR\"/",
-              "cp \"$STAGE\"/setup/flash.par \"$RUN_DIR\"/",
-              "cp \"$STAGE\"/jobs/* \"$RUN_DIR\"/",
-              "chmod +x \"$RUN_DIR\"/*.sh"]
-        for t in tables:
-            L.append(f"if [ -f \"$STAGE/setup/{t}\" ]; then cp \"$STAGE/setup/{t}\" \"$RUN_DIR\"/; "
-                     f"else cp {q(s.expand(s.table_store).rstrip('/') + '/' + t)} \"$RUN_DIR\"/; fi")
-        L.append("ls -l \"$RUN_DIR\"")
-    if steps.submit:
-        L += ["step submit",
-              "cd \"$RUN_DIR\"",
-              f"./submit.sh </dev/null -c {int(j.ntasks)} -r {int(j.ranks_per_node)} "
-              f"-m {q(j.mem_per_cpu)} -q {q(j.partition)}"]
-    L += ["step done", f"echo RUN_DIR=$RUN_DIR"]
-    return "\n".join(L) + "\n"
+            return f"{s.container_command} bash -lc {q(cmd)} </dev/null"
+        return f"bash -lc {q(cmd)} </dev/null"
+
+    where = " (in the build container)" if s.container_command.strip() else ""
+    table_lines = [f'if [ -f "$STAGE/setup/{t}" ]; then cp "$STAGE/setup/{t}" "$RUN_DIR"/; '
+                   f"else cp {q(s.expand(s.table_store).rstrip('/') + '/' + t)} \"$RUN_DIR\"/; fi"
+                   for t in tables]
+    return [
+        RemoteStep("stage", "Upload generated files and job scripts",
+                   f"rm -rf {stage} && mkdir -p {stage} && tar xzf - -C {stage} && ls -R {stage}",
+                   upload=True),
+        RemoteStep("copy_setup", f"Copy setup to SimulationMain/{sim}", pre + "\n".join([
+            f"SIMDIR=$FLASH_DIR/source/Simulation/SimulationMain/{sim}",
+            'mkdir -p "$SIMDIR"',
+            'cp "$STAGE"/setup/* "$SIMDIR"/',
+            'ls -l "$SIMDIR"'])),
+        RemoteStep("setup", "FLASH setup" + where, pre + in_container(
+            f"set -e; cd {s.flash_dir} && {setup_command(p)} -objdir={objdir}")),
+        RemoteStep("make", "Compile (make)" + where, pre + in_container(
+            f"set -e; cd {s.flash_dir}/{objdir} && make -j {int(s.make_jobs)} && ls -l flash4")
+            + "\n" + 'test -x "$FLASH_DIR/$OBJ/flash4" || { echo "flash4 was not built"; exit 1; }'),
+        RemoteStep("run_folder", "Create run folder", pre + "\n".join([
+            'mkdir -p "$RUN_DIR"',
+            'cp "$FLASH_DIR/$OBJ/flash4" "$RUN_DIR"/',
+            'cp "$STAGE"/setup/flash.par "$RUN_DIR"/',
+            'cp "$STAGE"/jobs/* "$RUN_DIR"/',
+            'chmod +x "$RUN_DIR"/*.sh',
+            'ls -l "$RUN_DIR"'])),
+        RemoteStep("tables", "Copy EOS/opacity tables into the run folder",
+                   pre + "\n".join(table_lines + ['ls -l "$RUN_DIR"'])),
+        RemoteStep("submit", "Submit (submit.sh)", pre + "\n".join([
+            'cd "$RUN_DIR"',
+            f"./submit.sh </dev/null -c {int(j.ntasks)} -r {int(j.ranks_per_node)} "
+            f"-m {q(j.mem_per_cpu)} -q {q(j.partition)}"])),
+    ]
+
+
+def filter_plan(steps: list[RemoteStep], groups: Steps) -> list[RemoteStep]:
+    """Switch steps on/off by group (upload, build, prepare, submit)."""
+    for st in steps:
+        st.enabled = getattr(groups, GROUPS[st.key]) or (st.key == "stage" and groups.prepare)
+    return steps
 
 
 # ---------------------------------------------------------------- ssh runner
@@ -366,31 +396,41 @@ def test_connection(s: ClusterSettings, log: Callable[[str], None]) -> bool:
     return rc == 0
 
 
+def run_step(st: RemoteStep, p: Project, s: ClusterSettings,
+             log: Callable[[str], None]) -> dict:
+    """Run one step. p must be for_cluster(p, s). Returns {"ok", "job_id", "output"}."""
+    log(f"\n=== [flashgen] {st.title}")
+    if st.upload:
+        rc, out = _run(ssh_argv(s, st.script), _stage_tar(p, s), log)
+    else:
+        rc, out = _run(ssh_argv(s, "bash -s"), st.script.encode(), log)
+    m = re.search(r"Submitted batch job (\d+)", out)
+    st.status = "ok" if rc == 0 else "failed"
+    if rc != 0:
+        log(f"ERROR: step failed (exit code {rc})")
+    return {"ok": rc == 0, "job_id": m.group(1) if m else None, "output": out}
+
+
 def run_workflow(p: Project, s: ClusterSettings, steps: Steps, run_name: str,
                  log: Callable[[str], None]) -> dict:
-    """Run the workflow. Returns {"ok", "job_id", "run_dir"}."""
+    """Run all enabled steps in order. Returns {"ok", "job_id", "run_dir"}."""
     p = for_cluster(p, s)
     problems = p.validate() + check(p, s)
     if problems:
         for e in problems:
             log("ERROR: " + e)
         return {"ok": False, "job_id": None, "run_dir": None}
-    stage = f"$HOME/.flashgen_stage/{p.sim_name}"
-    if steps.upload or steps.prepare:
-        log("=== [flashgen] stage: upload generated files and job scripts")
-        cmd = f"rm -rf {stage} && mkdir -p {stage} && tar xzf - -C {stage}"
-        rc, _ = _run(ssh_argv(s, cmd), _stage_tar(p, s), log)
-        if rc != 0:
-            log(f"ERROR: upload failed (exit code {rc})")
-            return {"ok": False, "job_id": None, "run_dir": None}
-    script = remote_script(p, s, steps, run_name)
-    rc, out = _run(ssh_argv(s, "bash -s"), script.encode(), log)
-    m = re.search(r"Submitted batch job (\d+)", out)
-    rd = re.search(r"^RUN_DIR=(.*)$", out, re.M)
-    if rc != 0:
-        log(f"ERROR: remote script failed (exit code {rc})")
-    return {"ok": rc == 0, "job_id": m.group(1) if m else None,
-            "run_dir": rd.group(1) if rd else None}
+    job = None
+    for st in filter_plan(plan(p, s, run_name), steps):
+        if not st.enabled:
+            continue
+        r = run_step(st, p, s, log)
+        job = r["job_id"] or job
+        if not r["ok"]:
+            return {"ok": False, "job_id": job, "run_dir": None}
+    run_dir = f"{s.expand(s.run_base).rstrip('/')}/{run_name}"
+    log(f"\n=== [flashgen] done\nRUN_DIR={run_dir}")
+    return {"ok": True, "job_id": job, "run_dir": run_dir}
 
 
 def job_status(s: ClusterSettings, job_id: str, log: Callable[[str], None]) -> None:
