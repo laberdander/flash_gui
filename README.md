@@ -124,10 +124,10 @@ behind the `pp-dask` alias:
 `singularity exec -B /usr/lib64/slurm -B /etc/slurm -B /var/run/munge -B /var/spool/slurm -B /var/lib/sss/pipes -B /cvmfs -B /lustre /cvmfs/phelix.gsi.de/sifs/cpu/dev/rlx9_ompi_ucx_flash.sif`.
 
 **Where the tables go.** By default the tables are copied into the run folder,
-where `flash4` is started inside the container, and flash.par names them
-without a path. Alternatively ("EOS/opacity tables" → `/tmp/<user> on every
-node`) the job copies them to `/tmp/$USER` on each node with
-`flash-initialize.sh` / `flash-finalize.sh`, and flash.par points there.
+and `run-file.sh` calls `flash-initialize.sh`, which copies them to `/tmp/$USER` on
+every node before flash4 starts (`flash-finalize.sh` removes them afterwards).
+flash.par reads them from `/tmp/<user>/<file>`. The other option ("Run folder
+only") skips the node copy and lets flash.par name the tables without a path.
 
 Requirements: an OpenSSH client and key-based login to the jump host and the
 login node (see below), because ssh runs with `BatchMode=yes` and cannot ask

@@ -297,10 +297,11 @@ class Output:
     basenm: str = "lasslab_"
     log_file: str = "lasslab.log"
     run_comment: str = "Laser Slab Example Simulation"
+    # 0 = not used (the line is left out of flash.par; FLASH's default 0 means "off")
     checkpoint_interval_time: float = 1.0
-    checkpoint_interval_step: int = 1000
+    checkpoint_interval_step: int = 0
     plot_interval_time: float = 0.01e-09
-    plot_interval_step: int = 100
+    plot_interval_step: int = 0
     plot_vars: list[str] = field(
         default_factory=lambda: ["dens", "depo", "tele", "tion", "trad", "ye", "sumy"])
     plot_materials: bool = True   # also write one plot var per material
@@ -325,7 +326,7 @@ class Job:
     job_name: str = ""            # empty: simulation name
     # where flash4 reads the EOS/opacity tables: "run_dir" = copied into the run folder
     # (flash.par names them without a path), "node_tmp" = copied to /tmp/<user> on each node
-    tables_location: str = "run_dir"
+    tables_location: str = "node_tmp"
 
 
 @dataclass

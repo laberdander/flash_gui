@@ -463,11 +463,16 @@ def make_par(p: Project) -> str:
     kv("basenm", o.basenm)
 
     L += _banner("I/O PARAMETERS")
-    kv("checkpointFileIntervalTime", o.checkpoint_interval_time)
-    kv("checkpointFileIntervalStep", o.checkpoint_interval_step)
+    # an interval of 0 is not written (FLASH default 0 = off)
+    if o.checkpoint_interval_time > 0:
+        kv("checkpointFileIntervalTime", o.checkpoint_interval_time)
+    if o.checkpoint_interval_step > 0:
+        kv("checkpointFileIntervalStep", o.checkpoint_interval_step)
     kv("plotFileNumber", 0)
-    kv("plotFileIntervalStep", o.plot_interval_step)
-    kv("plotFileIntervalTime", o.plot_interval_time)
+    if o.plot_interval_step > 0:
+        kv("plotFileIntervalStep", o.plot_interval_step)
+    if o.plot_interval_time > 0:
+        kv("plotFileIntervalTime", o.plot_interval_time)
     pv = list(o.plot_vars)
     if o.plot_materials:
         pv += [m.name for m in p.materials if m.name not in pv]
