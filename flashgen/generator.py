@@ -662,6 +662,7 @@ def make_par(p: Project) -> str:
     L += _banner("TIME PARAMETERS")
     kv("tstep_change_factor", 1.10)
     kv("cfl", float(ph.cfl))
+    kv("eintSwitch", 1.0e-3)
     kv("dt_diff_factor", 1.0e100)
     kv("rt_dtFactor", 1.0e100)
     kv("hx_dtFactor", 1.0e100)

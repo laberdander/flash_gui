@@ -22,7 +22,7 @@ from .elements import ELEMENTS, SYMBOLS, parse_formula
 from .generator import (generate, make_config, make_customize_prolong, make_data, make_init,
                         make_initblock, make_makefile, make_par, setup_command)
 from .laser import fwhm_from_radius, radius_from_fwhm
-from .model import (EOS_TABLE_TYPES, EOS_TYPES, GEOMETRIES, SHAPES, TABLE_TYPE_BY_EXT,
+from .model import (ED_GRID_TYPES, EOS_TABLE_TYPES, EOS_TYPES, GEOMETRIES, SHAPES, TABLE_TYPE_BY_EXT,
                     TABLE_TYPES, Beam, Element, Material, Project, Pulse, Region,
                     auto_material_name, resolve_beam, table_type_from_file)
 
@@ -425,13 +425,25 @@ class ElementsDialog(W.QDialog):
 
 
 # ----------------------------------------------------------------- material tab
-MAT_COLS = [("name", "Species (≤4)"), ("label", "Label"), ("elements", "Composition"),
+# short headers keep the table narrow; the long text is the header tooltip
+MAT_COLS = [("name", "Species"), ("label", "Label"), ("elements", "Comp."),
             ("A", "A"), ("Z", "Z"),
-            ("Zmin", "Zmin"), ("gamma", "γ (eos_gam)"), ("rho", "ρ [g/cm³]"),
-            ("tele", "Te [K]"), ("tion", "Ti [K] (empty = Te)"), ("trad", "Trad [K] (empty = Te)"),
-            ("eos_type", "EOS"), ("eos_subtype", "EOS table type"), ("eos_table", "EOS table file"),
-            ("use_opacity", "Opacity"), ("op_filetype", "Opacity type"), ("op_file", "Opacity file"),
+            ("Zmin", "Zmin"), ("gamma", "γ"), ("rho", "ρ [g/cc]"),
+            ("tele", "Te [K]"), ("tion", "Ti [K]"), ("trad", "Trad [K]"),
+            ("eos_type", "EOS"), ("eos_subtype", "EOS type"), ("eos_table", "EOS file"),
+            ("use_opacity", "Opac."), ("op_filetype", "Opac. type"), ("op_file", "Opac. file"),
             ("op_absorb", "Absorb"), ("op_emiss", "Emiss"), ("op_trans", "Trans")]
+MAT_TIPS = {"name": "FLASH species name (max. 4 characters, lowercase)",
+            "elements": "Composition: build the material from several elements",
+            "Zmin": "Minimum ionisation ms_<name>ZMin", "gamma": "Adiabatic index (only for eos_gam)",
+            "rho": "Initial density [g/cm³]", "tele": "Initial electron temperature [K]",
+            "tion": "Initial ion temperature [K], empty = Te",
+            "trad": "Initial radiation temperature [K], empty = Te",
+            "eos_type": "EOS: tabulated (eos_tab) or gamma law (eos_gam)",
+            "eos_subtype": "EOS table type (detected from the file extension)",
+            "eos_table": "EOS table file", "use_opacity": "Use tabulated opacities",
+            "op_filetype": "Opacity table type (detected from the file extension)",
+            "op_file": "Opacity table file"}
 FLOAT_FIELDS = {"A", "Z", "Zmin", "gamma", "rho", "tele", "tion", "trad"}
 COMBO_FIELDS = {"eos_type": EOS_TYPES, "eos_subtype": EOS_TABLE_TYPES, "op_filetype": TABLE_TYPES,
                 "op_absorb": ["op_tabpa", "op_constant"], "op_emiss": ["op_tabpe", "op_constant"],
@@ -441,9 +453,10 @@ TABLE_FIELDS = ("eos_table", "op_file")      # combo boxes listing the table fol
 TABLE_EXT = tuple(sorted(set(TABLE_TYPE_BY_EXT) | {".ionmix", ".dat"}))   # includes .ses, .tops
 # columns shown only with "Show advanced columns" (types are detected from the file name)
 # (empty Ti/Trad = same as Te)
-ADVANCED_FIELDS = ("tion", "trad", "Zmin", "eos_subtype", "op_filetype", "op_absorb", "op_emiss",
+ADVANCED_FIELDS = ("tion", "trad", "gamma", "Zmin", "eos_subtype", "op_filetype", "op_absorb", "op_emiss",
                    "op_trans")
 SEPARATE_T_FIELDS = ("tion", "trad")
+STRETCH_FIELDS = ("label", "eos_table", "op_file")       # share the free width
 OPTIONAL_FLOATS = ("Zmin", "gamma", "tion", "trad")     # empty cell = None
 NUM_ROLE = Qt.ItemDataRole.UserRole                      # full-precision value of a number cell
 
@@ -466,7 +479,8 @@ class ElementsButton(W.QPushButton):
 
     def refresh(self):
         m = Material(elements=self.elements)
-        self.setText((m.formula() + " …") if self.elements else "single element …")
+        self.setText((m.formula() + " …") if self.elements else "single …")
+        self.setToolTip("Build the material from several elements")
 
 
 class MaterialTab(W.QWidget):
@@ -512,11 +526,17 @@ class MaterialTab(W.QWidget):
         v.addLayout(opts)
         self.table = W.QTableWidget(0, len(MAT_COLS))
         self.table.setHorizontalHeaderLabels([c[1] for c in MAT_COLS])
-        self.table.horizontalHeader().setSectionResizeMode(W.QHeaderView.ResizeMode.ResizeToContents)
-        for f in TABLE_FIELDS:      # file names need room; the user can still drag the column
-            self.table.horizontalHeader().setSectionResizeMode(
-                COL[f], W.QHeaderView.ResizeMode.Interactive)
-            self.table.setColumnWidth(COL[f], 200)
+        for f, tip in MAT_TIPS.items():
+            self.table.horizontalHeaderItem(COL[f]).setToolTip(tip)
+        # every column only as wide as its content (incl. the combo boxes in it); label and
+        # file names share the remaining width, so the table never needs horizontal scrolling
+        # (long names are cut, the full name is in the tooltip)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(W.QHeaderView.ResizeMode.ResizeToContents)
+        hh.setMinimumSectionSize(30)
+        for f in STRETCH_FIELDS:
+            hh.setSectionResizeMode(COL[f], W.QHeaderView.ResizeMode.Stretch)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         v.addWidget(self.table)
         bg = W.QHBoxLayout()
         bg.addWidget(W.QLabel("Background material (fills everything outside the regions):"))
@@ -697,8 +717,9 @@ class MaterialTab(W.QWidget):
             if not (isinstance(fcb, W.QComboBox) and isinstance(tcb, W.QComboBox)):
                 continue
             t = table_type_from_file(fcb.currentText())
-            fcb.setToolTip(f"Table type: {t} (from the file extension)" if t else
-                           "Unknown extension: set the table type under “Show advanced columns”")
+            fcb.setToolTip(fcb.currentText() + "\n" + (
+                f"Table type: {t} (from the file extension)" if t else
+                "Unknown extension: set the table type under “Show advanced columns”"))
             if t and tcb.currentText() != t:
                 tcb.blockSignals(True)
                 tcb.setCurrentText(t)
@@ -718,6 +739,13 @@ class MaterialTab(W.QWidget):
                 if (kind or (st.currentText() if isinstance(st, W.QComboBox) else "")) == "sesame":
                     return True
         return False
+
+    def _fit_combo(self, cb: W.QComboBox):
+        """Combo box as wide as its current text (not its longest list entry)."""
+        cb.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        cb.setMinimumContentsLength(max(4, len(cb.currentText())))
+        cb.updateGeometry()
+        self.table.resizeColumnsToContents()
 
     # number cells -----------------------------------------------------
     def _num_item(self, val) -> W.QTableWidgetItem:
@@ -754,6 +782,10 @@ class MaterialTab(W.QWidget):
             return
         if MAT_COLS[it.column()][0] in FLOAT_FIELDS:
             self._set_num(it, self._num_value(it))
+        elif it.toolTip() != it.text():
+            self._loading = True
+            it.setToolTip(it.text())
+            self._loading = False
         self._emit()
 
     # library ----------------------------------------------------------
@@ -851,7 +883,9 @@ class MaterialTab(W.QWidget):
                 cb.addItems(self.table_choices())
                 cb.setCurrentText(str(val))
                 cb.setProperty("prev", str(val))
-                cb.setMinimumContentsLength(16)
+                cb.setSizeAdjustPolicy(
+                    W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+                cb.setMinimumContentsLength(6)
                 cb.currentTextChanged.connect(lambda *_, cb=cb, f=f: self._table_changed(cb, f))
                 self.table.setCellWidget(r, c, cb)
             elif f in COMBO_FIELDS:
@@ -859,6 +893,8 @@ class MaterialTab(W.QWidget):
                 cb.setEditable(f not in ("eos_type",))
                 cb.addItems(COMBO_FIELDS[f])
                 cb.setCurrentText(str(val))
+                self._fit_combo(cb)
+                cb.currentTextChanged.connect(lambda *_, cb=cb: self._fit_combo(cb))
                 cb.currentTextChanged.connect(lambda *_: self._emit())
                 self.table.setCellWidget(r, c, cb)
             elif f in FLOAT_FIELDS:
@@ -866,7 +902,9 @@ class MaterialTab(W.QWidget):
                     val = None          # empty cell = same as Te
                 self.table.setItem(r, c, self._num_item(val))
             else:
-                self.table.setItem(r, c, W.QTableWidgetItem(str(val)))
+                it = W.QTableWidgetItem(str(val))
+                it.setToolTip(str(val))
+                self.table.setItem(r, c, it)
         self._detect_types(r)
         self._loading = False
         self._emit()
@@ -1243,8 +1281,7 @@ class LaserTab(W.QWidget):
         self.f_nrays = W.QSpinBox()
         self.f_nrays.setRange(1, 10_000_000)
         self.f_grid = W.QComboBox()
-        self.f_grid.setEditable(True)
-        self.f_grid.addItems(["radial2D", "regular1D", "regular2D", "square2D", "delta2D"])
+        self.f_grid.addItems(ED_GRID_TYPES[1] + ED_GRID_TYPES[2])
         self.f_tics = W.QSpinBox()
         self.f_tics.setRange(1, 100000)
 
@@ -1446,6 +1483,8 @@ class LaserTab(W.QWidget):
         self.f_ra.setValue(b.gaussian_radius_major)
         self.f_rb.setValue(b.gaussian_radius_minor)
         self.f_nrays.setValue(b.number_of_rays)
+        if self.f_grid.findText(b.grid_type) < 0:      # old/unknown value: keep it visible,
+            self.f_grid.addItem(b.grid_type)           # validation reports it
         self.f_grid.setCurrentText(b.grid_type)
         self.f_tics.setValue(b.grid_n_radial_tics)
         self._busy = False

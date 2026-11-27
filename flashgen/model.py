@@ -41,6 +41,9 @@ def table_type_from_file(fname: str) -> str | None:
 #   zero   = keep all T > 0 rows, set negative P and E to zero
 #   flash  = original FLASH 4.8 cut (leaves negative pressures), for comparison
 SES_NEG_MODES = ["strict", "zero", "flash"]
+# valid ed_gridType values (laser ray grid inside the beam cross section)
+ED_GRID_TYPES = {1: ["regular1D", "statistical1D"],
+                 2: ["rectangular2D", "square2D", "delta2D", "radial2D", "statistical2D"]}
 OPACITY_KINDS = ["op_tabpa", "op_tabpe", "op_tabro", "op_constant"]
 MAX_STRING_LENGTH = 80   # FLASH string runtime parameters are cut at this length
 
@@ -535,6 +538,13 @@ class Project:
         for i, b in enumerate(self.laser.beams, 1):
             if not 1 <= b.pulse <= npulse:
                 err.append(f"Beam {i}: pulse {b.pulse} does not exist.")
+            if b.grid_type not in ED_GRID_TYPES[1] + ED_GRID_TYPES[2]:
+                err.append(f"Beam {i}: unknown grid type '{b.grid_type}' (valid: "
+                           + ", ".join(ED_GRID_TYPES[1] + ED_GRID_TYPES[2]) + ").")
+            elif b.grid_type not in ED_GRID_TYPES[1 if me.ndim == 1 else 2]:
+                err.append(f"Beam {i}: grid type '{b.grid_type}' does not fit a "
+                           f"{me.ndim}D simulation (use "
+                           + " or ".join(ED_GRID_TYPES[1 if me.ndim == 1 else 2]) + ").")
             if b.spot_by_fwhm and b.fwhm <= 0:
                 err.append(f"Beam {i}: FWHM must be > 0.")
             g = resolve_beam(b, me)
