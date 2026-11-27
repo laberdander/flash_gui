@@ -552,7 +552,7 @@ def make_par(p: Project) -> str:
         kv("ed_numberOfBeams", len(lz.beams))
         for ib, b in enumerate(lz.beams, 1):
             L.append(f"# Beam {ib}:")
-            g = resolve_beam(b, me)
+            g = resolve_beam(b, me, p.laser_3d())
             rx, ry = b.radii()
             if b.placement == "angle":
                 L.append(f"# target ({b.target_x:.4e}, {b.target_y:.4e}) cm, angle {b.angle:g} deg, "
@@ -562,6 +562,25 @@ def make_par(p: Project) -> str:
                          f"R = FWHM / (2 ln2^(1/(2*{b.gaussian_exponent:g}))) = {rx:.4e} cm")
             else:
                 L.append(f"# spot FWHM = {fwhm_from_radius(rx, b.gaussian_exponent):.4e} cm")
+            if not p.laser_3d():
+                # 1D, or 2D without 3D-in-2D: rays in the grid plane, only X (and Y) needed
+                axes = "X" if nd == 1 else "XY"
+                for ax, v in zip(axes, g.lens3):
+                    kv(f"ed_lens{ax}_{ib}", float(v))
+                if nd == 2:
+                    kv(f"ed_lensSemiAxisMajor_{ib}", float(b.lens_semi_axis_major))
+                for ax, v in zip(axes, g.target3):
+                    kv(f"ed_target{ax}_{ib}", float(v))
+                kv(f"ed_targetSemiAxisMajor_{ib}", float(b.target_semi_axis_major))
+                kv(f"ed_pulseNumber_{ib}", b.pulse)
+                kv(f"ed_wavelength_{ib}", float(b.wavelength))
+                kv(f"ed_crossSectionFunctionType_{ib}", b.cross_section)
+                if b.cross_section != "uniform":
+                    kv(f"ed_gaussianExponent_{ib}", float(b.gaussian_exponent))
+                    kv(f"ed_gaussianRadiusMajor_{ib}", float(rx))
+                kv(f"ed_numberOfRays_{ib}", b.number_of_rays)
+                kv(f"ed_gridType_{ib}", b.grid_type)
+                continue
             for ax, v in zip("XYZ", g.lens3):
                 kv(f"ed_lens{ax}_{ib}", float(v))
             kv(f"ed_lensSemiAxisMajor_{ib}", float(b.lens_semi_axis_major))

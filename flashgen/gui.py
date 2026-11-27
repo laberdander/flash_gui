@@ -147,7 +147,7 @@ class Preview(W.QWidget):
             qp.setClipRect(view)
             for b in p.laser.beams:
                 try:
-                    g = resolve_beam(b, me)
+                    g = resolve_beam(b, me, p.laser_3d())
                 except Exception:  # noqa: BLE001
                     continue
                 (lx, ly), (tx_, ty_) = g.lens2d, g.target2d
@@ -1196,8 +1196,10 @@ class LaserTab(W.QWidget):
         self._busy = False
         v = W.QVBoxLayout(self)
         top = W.QFormLayout()
+        self.top = top
         self.enabled = W.QCheckBox("Laser (energy deposition) on")
-        self.l3d = W.QCheckBox("3D-in-2D ray tracing")
+        self.l3d = W.QCheckBox("3D-in-2D ray tracing (off: rays in the grid plane, beams only "
+                               "need x and y)")
         self.wedge = FloatEdit()
         self.maxrays = W.QSpinBox()
         self.maxrays.setRange(1, 10_000_000)
@@ -1307,7 +1309,8 @@ class LaserTab(W.QWidget):
             "Angle: 0° = beam travels along +y (in r-z: along the axis, upwards), 90° = along −x, "
             "180° = along −y; positive angles put the lens on the +x side. In 1D: 0° = along +x, "
             "180° = along −x. With an empty lens distance the lens is placed just outside the "
-            "domain. Manual coordinates are FLASH ray-trace coordinates (in r-z: X = r, Z = z).")
+            "domain. Manual coordinates are FLASH ray-trace coordinates: with 3D-in-2D in r-z "
+            "X = r, Z = z; without 3D-in-2D (and in 1D) only X (= r) and Y (= z) are used.")
         note.setWordWrap(True)
         bl.addWidget(note)
         split.addWidget(bbox, 1)
@@ -1333,7 +1336,7 @@ class LaserTab(W.QWidget):
         for w in (self.f_pulse, self.f_nrays, self.f_tics):
             w.valueChanged.connect(lambda *_: self._store_beam())
         self.enabled.stateChanged.connect(lambda *_: self.changed.emit())
-        self.l3d.stateChanged.connect(lambda *_: self.changed.emit())
+        self.l3d.toggled.connect(self._l3d_toggled)
         self.adjust.stateChanged.connect(lambda *_: self.changed.emit())
         self.wedge.editingFinished.connect(self.changed)
         self.maxrays.valueChanged.connect(lambda *_: self.changed.emit())
@@ -1357,6 +1360,7 @@ class LaserTab(W.QWidget):
         p.mesh = self.mesh_getter()
         p.laser.pulses = self.pulses
         p.laser.beams = self.beams
+        p.laser.laser3Din2D = self.l3d.isChecked()
         return p
 
     def update_info(self):
@@ -1365,7 +1369,7 @@ class LaserTab(W.QWidget):
         if 0 <= self._ib < len(self.beams):
             b = self.beams[self._ib]
             try:
-                g = resolve_beam(b, p.mesh)
+                g = resolve_beam(b, p.mesh, p.laser_3d())
                 lx, ly = g.lens2d
                 self.f_lensinfo.setText(
                     f"→ lens at ({lx:.4g}, {ly:.4g}) cm in the grid plane, "
@@ -1471,8 +1475,10 @@ class LaserTab(W.QWidget):
         self.f_ty.setValue(b.target_y)
         self.f_angle.setValue(b.angle)
         self.f_dist.setValue(b.lens_distance)
-        self.f_lens.setText(", ".join(ffmt(x) for x in b.lens))
-        self.f_target.setText(", ".join(ffmt(x) for x in b.target))
+        nd = self.mesh_getter().ndim
+        n = 1 if nd == 1 else (3 if self.l3d.isChecked() else 2)   # coordinates FLASH uses
+        self.f_lens.setText(", ".join(ffmt(x) for x in b.lens[:n]))
+        self.f_target.setText(", ".join(ffmt(x) for x in b.target[:n]))
         self.f_lsemi.setValue(b.lens_semi_axis_major)
         self.f_tsemi_a.setValue(b.target_semi_axis_major)
         self.f_tsemi_b.setValue(b.target_semi_axis_minor)
@@ -1503,6 +1509,48 @@ class LaserTab(W.QWidget):
         self._set_row_visible(self.f_rb, not fwhm)
         nd = self.mesh_getter().ndim
         self._set_row_visible(self.f_ty, angle and nd == 2)
+        ray3d = nd == 2 and self.l3d.isChecked()
+        # without 3D-in-2D (and in 1D) the beam is a line: no minor axes, no radial tics
+        self._set_row_visible(self.f_tsemi_b, ray3d)
+        self._set_row_visible(self.f_rb, ray3d and not fwhm)
+        self._set_row_visible(self.f_lsemi, nd == 2)
+        self._set_row_visible(self.f_tics, self.f_grid.currentText() == "radial2D")
+        axes = "X, Y, Z" if ray3d else ("X" if nd == 1 else "X, Y")
+        for w, what in ((self.f_lens, "Lens"), (self.f_target, "Target")):
+            lab = self.bform.labelForField(w)
+            if lab is not None:
+                lab.setText(f"{what} {axes} [cm]")
+        for w in (self.l3d, self.wedge):
+            w.setVisible(nd == 2)
+            lab = self.top.labelForField(w)
+            if lab is not None:
+                lab.setVisible(nd == 2)
+        self.wedge.setEnabled(ray3d)
+
+    def _l3d_toggled(self, on: bool):
+        """Switch every beam to grid/cross-section types that fit the ray-tracing mode."""
+        if self.signalsBlocked():
+            return
+        cyl = self.mesh_getter().geometry == "cylindrical"
+        for b in self.beams:
+            if cyl:     # manual r-z coordinates: 3D-in-2D (X=r, Z=z) <-> planar (X=r, Y=z)
+                for v in (b.lens, b.target):
+                    if on:
+                        v[:] = [v[0], 0.0, v[1]]
+                    else:
+                        v[:] = [v[0], v[2], 0.0]
+            if on:
+                if b.grid_type in ED_GRID_TYPES[1]:
+                    b.grid_type = "radial2D"
+                if b.cross_section == "gaussian1D":
+                    b.cross_section = "gaussian2D"
+            else:
+                if b.grid_type in ED_GRID_TYPES[2]:
+                    b.grid_type = "statistical1D"
+                if b.cross_section == "gaussian2D":
+                    b.cross_section = "gaussian1D"
+        self._show_beam()
+        self.changed.emit()
 
     def _store_beam(self):
         if self._busy or not 0 <= self._ib < len(self.beams):

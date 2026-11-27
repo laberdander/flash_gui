@@ -246,18 +246,25 @@ class BeamGeometry:
     distance: float
 
 
-def resolve_beam(b: Beam, mesh: Mesh) -> BeamGeometry:
+def resolve_beam(b: Beam, mesh: Mesh, ray3d: bool = True) -> BeamGeometry:
+    """ray3d: 3D-in-2D ray tracing (ed_laser3Din2D). Without it (and in 1D) the rays live in
+    the grid plane and FLASH coordinates are the grid coordinates (r-z: X = r, Y = z)."""
     cyl = mesh.geometry == "cylindrical" and mesh.ndim == 2
     dom = mesh.domain()
+    three = ray3d and mesh.ndim == 2
 
     def to3(x, y):
         if mesh.ndim == 1:
             return [x, 0.0, 0.0]
+        if not three:
+            return [x, y, 0.0]
         return [x, 0.0, y] if cyl else [x, y, 0.0]
 
     def to2(v):
         if mesh.ndim == 1:
             return (v[0], 0.0)
+        if not three:
+            return (v[0], v[1])
         return (v[0], v[2]) if cyl else (v[0], v[1])
 
     if b.placement == "manual":
@@ -423,6 +430,11 @@ class Project:
                 return m
         raise KeyError(name)
 
+    def laser_3d(self) -> bool:
+        """True if rays are traced in 3D (2D run with ed_laser3Din2D); False in 1D and for
+        planar ray tracing in 2D, where beams only have x (and y) coordinates."""
+        return self.mesh.ndim == 2 and self.laser.laser3Din2D
+
     def uses_sesame(self) -> bool:
         return any(m.eos_type == "eos_tab" and m.eos_kind == "sesame" for m in self.materials)
 
@@ -538,16 +550,23 @@ class Project:
         for i, b in enumerate(self.laser.beams, 1):
             if not 1 <= b.pulse <= npulse:
                 err.append(f"Beam {i}: pulse {b.pulse} does not exist.")
+            gdim = 2 if self.laser_3d() else 1
+            mode = "3D-in-2D ray tracing" if gdim == 2 else (
+                "1D" if me.ndim == 1 else "2D without 3D-in-2D ray tracing")
             if b.grid_type not in ED_GRID_TYPES[1] + ED_GRID_TYPES[2]:
                 err.append(f"Beam {i}: unknown grid type '{b.grid_type}' (valid: "
                            + ", ".join(ED_GRID_TYPES[1] + ED_GRID_TYPES[2]) + ").")
-            elif b.grid_type not in ED_GRID_TYPES[1 if me.ndim == 1 else 2]:
-                err.append(f"Beam {i}: grid type '{b.grid_type}' does not fit a "
-                           f"{me.ndim}D simulation (use "
-                           + " or ".join(ED_GRID_TYPES[1 if me.ndim == 1 else 2]) + ").")
+            elif b.grid_type not in ED_GRID_TYPES[gdim]:
+                err.append(f"Beam {i}: grid type '{b.grid_type}' does not fit {mode} (use "
+                           + " or ".join(ED_GRID_TYPES[gdim]) + ").")
+            if gdim == 2 and b.cross_section == "gaussian1D":
+                err.append(f"Beam {i}: 3D-in-2D ray tracing needs cross section gaussian2D "
+                           "or uniform.")
+            if gdim == 1 and b.cross_section == "gaussian2D":
+                err.append(f"Beam {i}: {mode} needs cross section gaussian1D or uniform.")
             if b.spot_by_fwhm and b.fwhm <= 0:
                 err.append(f"Beam {i}: FWHM must be > 0.")
-            g = resolve_beam(b, me)
+            g = resolve_beam(b, me, self.laser_3d())
             if lz.inside_domain(g.lens2d, me.domain(), cyl):
                 err.append(f"Beam {i}: the lens lies inside the simulation domain, "
                            "it must be outside.")

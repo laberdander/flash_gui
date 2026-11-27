@@ -97,7 +97,14 @@ the file (E15.8 or E22.15) on its own.
   180° = along −x. With an empty lens distance the lens is put just outside the
   domain (the whole lens disc, plus 2 % of the domain size); a lens inside the
   domain is reported as an error. "Manual" placement takes FLASH's lens/target
-  coordinates directly (in r-z: X = r, Z = z).
+  coordinates directly (in r-z with 3D-in-2D: X = r, Z = z).
+- **3D-in-2D ray tracing** (`ed_laser3Din2D`, 2D only): switched off, the rays
+  stay in the grid plane and each beam only gets X and Y (in r-z: X = r,
+  Y = z); in 1D only X. flash.par then leaves out the Z coordinates, the minor
+  semi-axes, torsion and radial tics, and the beam needs a 1D grid type
+  (`regular1D`, `statistical1D`) and cross section `gaussian1D` or `uniform`.
+  Toggling the checkbox converts the beams' grid type, cross section and manual
+  r-z coordinates.
 - **Spot size:** either the Gaussian (1/e) radius or the FWHM, with
   R = FWHM / (2 · ln2^(1/(2γ))), γ = super-Gaussian exponent.
 - **Power or peak intensity:** each pulse is given either as power [W] (what
