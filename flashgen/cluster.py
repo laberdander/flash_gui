@@ -228,7 +228,8 @@ def for_cluster(p: Project, s: ClusterSettings) -> Project:
 
 
 GROUPS = {"stage": "upload", "copy_setup": "upload", "setup": "build", "make": "build",
-          "run_folder": "prepare", "tables": "prepare", "submit": "submit"}
+          "run_folder": "prepare", "tables": "prepare", "submit": "submit",
+          "cleanup": "prepare"}
 
 
 @dataclass
@@ -293,6 +294,8 @@ def plan(p: Project, s: ClusterSettings, run_name: str) -> list[RemoteStep]:
             'cd "$RUN_DIR"',
             f"./submit.sh </dev/null -c {int(j.ntasks)} -r {int(j.ranks_per_node)} "
             f"-m {q(j.mem_per_cpu)} -q {q(j.partition)}"])),
+        RemoteStep("cleanup", "Delete the temporary upload folder",
+                   pre + 'rm -rf "${STAGE:?}"\necho "deleted $STAGE"'),
     ]
 
 

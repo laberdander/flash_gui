@@ -104,6 +104,8 @@ needed):
 4. **Tables**: copy the EOS/opacity tables into the run folder (from the local
    table folder if it has them, otherwise from the table store on the cluster)
 5. **Submit** with `./submit.sh -c <ranks> -r <ranks per node> -m <mem> -q <queue>`
+6. **Clean up**: delete the temporary upload folder `~/.flashgen_stage/<simulation>`
+   on the login node
 
 Click **Prepare steps** to get the list of steps. Select a step to see its
 commands; you can edit them before running. Then use **Run next step** to click
