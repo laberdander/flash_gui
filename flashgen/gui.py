@@ -1412,6 +1412,8 @@ class ClusterTab(W.QWidget):
         add("user", "User name", "e.g. lwegert")
         add("ssh_options", "Extra ssh options")
         add("flash_dir", "FLASH directory", "~/FLASH4.8")
+        add("sim_base", "Simulation folder",
+            "optional, e.g. /u/USER/WorkDirectory/Simulations (linked into SimulationMain)")
         add("container_command", "Build container command",
             "runs: <this> bash -lc '<setup && make>'; empty = no container")
         preset = W.QPushButton("Use GSI container (pp-dask)")

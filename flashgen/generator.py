@@ -718,6 +718,19 @@ New materials or regions need a new setup + make.
 """
 
 
+_TEMPLATES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates")
+
+
+def make_makefile(p: Project) -> str:
+    return "Simulation += Simulation_data.o\n"
+
+
+def make_customize_prolong(p: Project) -> str:
+    """Simulation_customizeProlong.F90 as in LaserSlab (only the header names the simulation)."""
+    with open(os.path.join(_TEMPLATES, "Simulation_customizeProlong.F90"), encoding="utf-8") as f:
+        return f.read().replace("SimulationMain/LaserSlab/", f"SimulationMain/{p.sim_name}/", 1)
+
+
 def generate(p: Project, outdir: str) -> dict[str, str]:
     """Validate and write all files. Returns {filename: content}.
 
@@ -732,6 +745,8 @@ def generate(p: Project, outdir: str) -> dict[str, str]:
         "Simulation_data.F90": make_data(p),
         "Simulation_init.F90": make_init(p),
         "Simulation_initBlock.F90": make_initblock(p),
+        "Simulation_customizeProlong.F90": make_customize_prolong(p),
+        "Makefile": make_makefile(p),
         "flash.par": make_par(p),
         "setup_command.txt": setup_command(p) + "\n",
         "README.txt": make_readme(p),

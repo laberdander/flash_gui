@@ -53,6 +53,9 @@ class ClusterSettings:
     ssh_command: str = "ssh"
     # build
     flash_dir: str = "~/FLASH4.8"    # FLASH installation on the cluster
+    # optional own folder for the simulation sources, e.g. /u/USER/WorkDirectory/Simulations.
+    # The files go to <sim_base>/<sim>; SimulationMain/<sim> becomes a link to it.
+    sim_base: str = ""
     # command that runs its argument inside the build container. The build command is
     # appended as:  <container_command> bash -lc '<setup or make>'
     # Empty: build without a container.
@@ -267,15 +270,34 @@ def plan(p: Project, s: ClusterSettings, run_name: str) -> list[RemoteStep]:
     table_lines = [f'if [ -f "$STAGE/setup/{t}" ]; then cp "$STAGE/setup/{t}" "$RUN_DIR"/; '
                    f"else cp {q(s.expand(s.table_store).rstrip('/') + '/' + t)} \"$RUN_DIR\"/; fi"
                    for t in tables]
+    main = f"$FLASH_DIR/source/Simulation/SimulationMain/{sim}"
+    if s.sim_base.strip():
+        base = s.expand(s.sim_base.strip()).rstrip("/")
+        sim_dest = f"{base}/{sim} (linked from SimulationMain)"
+        copy_lines = [
+            f'SIMDIR={q(base + "/" + sim)}',
+            f'LINK="{main}"',
+            'mkdir -p "$SIMDIR"',
+            'cp "$STAGE"/setup/* "$SIMDIR"/',
+            '# FLASH setup only looks in SimulationMain, so put a link there',
+            'if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then',
+            '  echo "$LINK is a real folder; move or delete it, then run this step again"; exit 1',
+            'fi',
+            'ln -sfn "$SIMDIR" "$LINK"',
+            'ls -l "$LINK"',
+            'ls -l "$SIMDIR"']
+    else:
+        sim_dest = f"SimulationMain/{sim}"
+        copy_lines = [
+            f'SIMDIR="{main}"',
+            'mkdir -p "$SIMDIR"',
+            'cp "$STAGE"/setup/* "$SIMDIR"/',
+            'ls -l "$SIMDIR"']
     return [
         RemoteStep("stage", "Upload generated files and job scripts",
                    f"rm -rf {stage} && mkdir -p {stage} && tar xzf - -C {stage} && ls -R {stage}",
                    upload=True),
-        RemoteStep("copy_setup", f"Copy setup to SimulationMain/{sim}", pre + "\n".join([
-            f"SIMDIR=$FLASH_DIR/source/Simulation/SimulationMain/{sim}",
-            'mkdir -p "$SIMDIR"',
-            'cp "$STAGE"/setup/* "$SIMDIR"/',
-            'ls -l "$SIMDIR"'])),
+        RemoteStep("copy_setup", f"Copy setup to {sim_dest}", pre + "\n".join(copy_lines)),
         RemoteStep("setup", "FLASH setup" + where, pre + in_container(
             f"set -e; cd {s.flash_dir} && {setup_command(p)} -objdir={objdir}")),
         RemoteStep("make", "Compile (make)" + where, pre + in_container(

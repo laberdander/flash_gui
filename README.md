@@ -95,7 +95,11 @@ The GUI can do the whole cluster part for you, over `ssh` (through a jump host i
 needed):
 
 1. **Upload** the generated files and job scripts, then copy the setup to
-   `<FLASH>/source/Simulation/SimulationMain/<simulation>/`
+   `<FLASH>/source/Simulation/SimulationMain/<simulation>/`. If you set a
+   **Simulation folder** (e.g. `/u/<user>/WorkDirectory/Simulations`), the files
+   go to `<Simulation folder>/<simulation>/` instead, and
+   `SimulationMain/<simulation>` becomes a link to it, because FLASH's
+   `./setup` only looks for simulations in SimulationMain
 2. **Build** inside the build container: `./setup … -objdir=obj_<simulation>`,
    then `make`
 3. **Run folder**: create `<run base>/<simulation>_<date>_<time>/` on lustre with
