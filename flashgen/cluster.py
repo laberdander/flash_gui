@@ -59,6 +59,8 @@ class ClusterSettings:
     # optional own folder for the simulation sources, e.g. /u/USER/WorkDirectory/Simulations.
     # The files go to <sim_base>/<sim>; SimulationMain/<sim> becomes a link to it.
     sim_base: str = ""
+    # ./setup -site=<site>; empty = the login host (e.g. virgo4.hpc.gsi.de)
+    site: str = ""
     # finished builds (flash4 + build.json + sources), one folder per build
     build_library: str = "/u/USER/WorkDirectory/flash_builds"
     # command that runs its argument inside the build container. The build command is
@@ -238,6 +240,7 @@ def for_cluster(p: Project, s: ClusterSettings) -> Project:
     flash4 is started inside the container, and flash.par names them without a path.
     "node_tmp": "flash-job.sh init" copies them to /tmp/<user> on every node."""
     q = copy.deepcopy(p)
+    q.site = s.site.strip() or s.login_host.strip()
     if tables_on_node(q):
         q.output.cluster_table_dir = f"/tmp/{s.user}" if s.user else "/tmp"
     else:
@@ -262,7 +265,8 @@ def _strip_defaults(config: str) -> str:
 def build_parts(p: Project) -> dict[str, str]:
     """Everything that is compiled into flash4 (numbers in flash.par are not)."""
     sim = re.compile(r"\b" + re.escape(p.sim_name) + r"\b")
-    parts = {"setup": setup_command(p),
+    # -site only picks compiler settings; the binary does not depend on its name
+    parts = {"setup": " ".join(t for t in setup_command(p).split() if not t.startswith("-site=")),
              "Config": _strip_defaults(make_config(p)),
              "Simulation_data.F90": make_data(p),
              "Simulation_init.F90": make_init(p),
@@ -301,7 +305,7 @@ def setup_options(cmd: str) -> dict[str, str]:
     if len(toks) > 2:
         out["simulation"] = toks[2]
     for t in toks[3:]:
-        if t.startswith("-objdir="):
+        if t.startswith(("-objdir=", "-site=")):
             continue
         k, _, v = t.partition("=")
         out[k] = v or "on"
@@ -742,3 +746,14 @@ def cancel_job(s: ClusterSettings, job_id: str, log: Callable[[str], None]) -> b
 def tail_file(s: ClusterSettings, path: str, lines: int,
               log: Callable[[str], None]) -> None:
     _run(ssh_argv(s, f"tail -n {int(lines)} {shlex.quote(path)}"), None, log)
+
+
+def list_tables(s: ClusterSettings, log: Callable[[str], None]) -> list[str] | None:
+    """File names in the table store on the cluster."""
+    d = shlex.quote(s.expand(s.table_store).rstrip("/"))
+    rc, out = _run(ssh_argv(s, f"ls -1p {d} && echo @@END"), None, lambda _l: None)
+    if rc != 0 or "@@END" not in out:
+        log(out.strip() or f"ssh failed (exit code {rc})")
+        return None
+    names = out.split("@@END")[0].splitlines()
+    return [n.strip() for n in names if n.strip() and not n.endswith("/")]

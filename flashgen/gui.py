@@ -23,7 +23,7 @@ from .generator import (generate, make_config, make_customize_prolong, make_data
                         make_initblock, make_makefile, make_par, setup_command)
 from .laser import fwhm_from_radius, radius_from_fwhm
 from .model import (EOS_TYPES, GEOMETRIES, SHAPES, TABLE_TYPES, Beam, Element, Material,
-                    Project, Pulse, Region, resolve_beam)
+                    Project, Pulse, Region, auto_material_name, resolve_beam)
 
 W = QtWidgets
 
@@ -424,7 +424,7 @@ class ElementsDialog(W.QDialog):
 
 
 # ----------------------------------------------------------------- material tab
-MAT_COLS = [("name", "Name (≤4)"), ("label", "Label"), ("elements", "Composition"),
+MAT_COLS = [("name", "Species (≤4)"), ("label", "Label"), ("elements", "Composition"),
             ("A", "A"), ("Z", "Z"),
             ("Zmin", "Zmin"), ("gamma", "γ (eos_gam)"), ("rho", "ρ [g/cm³]"),
             ("tele", "Te [K]"), ("tion", "Ti [K]"), ("trad", "Trad [K]"),
@@ -436,6 +436,8 @@ COMBO_FIELDS = {"eos_type": EOS_TYPES, "eos_subtype": TABLE_TYPES, "op_filetype"
                 "op_absorb": ["op_tabpa", "op_constant"], "op_emiss": ["op_tabpe", "op_constant"],
                 "op_trans": ["op_tabro", "op_constant"]}
 COL = {f: i for i, (f, _) in enumerate(MAT_COLS)}
+TABLE_FIELDS = ("eos_table", "op_file")      # combo boxes listing the table folder(s)
+TABLE_EXT = (".cn4", ".prp", ".imx", ".ionmix", ".ionmix4", ".ionmix6", ".dat")
 
 
 class ElementsButton(W.QPushButton):
@@ -451,9 +453,14 @@ class ElementsButton(W.QPushButton):
 
 class MaterialTab(W.QWidget):
     changed = QtCore.pyqtSignal()
+    renamed = QtCore.pyqtSignal(dict)        # {old species name: new name}
 
     def __init__(self):
         super().__init__()
+        self.settings_getter = None          # cluster settings, set by MainWindow
+        self._local_tables: list[str] = []
+        self._cluster_tables: list[str] = []
+        self.worker = None
         v = W.QVBoxLayout(self)
         top = W.QHBoxLayout()
         self.lib = W.QComboBox()
@@ -463,12 +470,20 @@ class MaterialTab(W.QWidget):
         b_save = W.QPushButton("Save selected to library")
         b_dlib = W.QPushButton("Delete from library")
         b_del = W.QPushButton("Remove")
+        self.b_ctab = W.QPushButton("List cluster tables")
+        self.b_ctab.setToolTip("Read the table store on the cluster (Cluster tab) so its files "
+                               "can be picked as EOS/opacity table")
         for w in (self.lib, b_lib, b_new):
             top.addWidget(w)
         top.addStretch()
-        for w in (b_save, b_dlib, b_del):
+        for w in (self.b_ctab, b_save, b_dlib, b_del):
             top.addWidget(w)
         v.addLayout(top)
+        self.auto = W.QCheckBox("Automatic species names: background “cham”, the others mata, "
+                                "matb, matc, … in table order (use the Label column for your "
+                                "own names)")
+        self.auto.setChecked(True)
+        v.addWidget(self.auto)
         self.table = W.QTableWidget(0, len(MAT_COLS))
         self.table.setHorizontalHeaderLabels([c[1] for c in MAT_COLS])
         self.table.horizontalHeader().setSectionResizeMode(W.QHeaderView.ResizeMode.ResizeToContents)
@@ -480,7 +495,9 @@ class MaterialTab(W.QWidget):
         bg.addStretch()
         v.addLayout(bg)
         hint = W.QLabel(
-            "The name becomes the FLASH species name (max. 4 characters, lowercase). "
+            "The species name is used by FLASH (max. 4 characters, lowercase). EOS and opacity "
+            "files can be picked from the local table folder (Output tab) and the table store "
+            "on the cluster (“List cluster tables”). "
             "Use “Composition” to build a material from several elements; A and Z are then "
             "computed and greyed out. Library entries marked ★ are your own, stored in "
             f"{library.USER_FILE}.")
@@ -492,9 +509,126 @@ class MaterialTab(W.QWidget):
         b_dlib.clicked.connect(self._delete_from_lib)
         b_del.clicked.connect(self.remove)
         self.table.itemChanged.connect(lambda *_: self._emit())
-        self.bg.currentIndexChanged.connect(lambda *_: self.changed.emit())
+        self.bg.currentIndexChanged.connect(lambda *_: self._bg_changed())
+        self.auto.toggled.connect(lambda *_: self._emit())
+        self.b_ctab.clicked.connect(self._list_cluster_tables)
         self._loading = False
         self._reload_lib()
+
+    # automatic names --------------------------------------------------
+    def _bg_changed(self):
+        if not self._loading:
+            self._apply_auto()
+            self.changed.emit()
+
+    def _apply_auto(self):
+        """Rename the species by row: background row -> cham, others mata, matb, ..."""
+        auto = self.auto.isChecked()
+        old = self.names()
+        bgi = self.bg.currentIndex()
+        if auto:
+            new, k = [], 0
+            for r in range(len(old)):
+                if r == bgi:
+                    new.append("cham")
+                else:
+                    new.append(auto_material_name(k))
+                    k += 1
+        else:
+            new = old
+        self._loading = True
+        for r, n in enumerate(new):
+            it = self.table.item(r, 0)
+            if it is None:
+                continue
+            if it.text() != n:
+                it.setText(n)
+            if auto:
+                it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                it.setBackground(QtGui.QBrush(QtGui.QColor(128, 128, 128, 70)))
+            else:
+                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsEditable)
+                it.setBackground(QtGui.QBrush())
+        self.bg.blockSignals(True)
+        self.bg.clear()
+        self.bg.addItems(new)
+        self.bg.setCurrentIndex(bgi if 0 <= bgi < len(new) else 0)
+        self.bg.blockSignals(False)
+        self._loading = False
+        mp = {o: n for o, n in zip(old, new) if o != n}
+        if mp:
+            self.renamed.emit(mp)
+
+    # table files ------------------------------------------------------
+    def set_local_table_dir(self, folder: str):
+        files = []
+        d = os.path.expanduser(folder.strip()) if folder else ""
+        if d and os.path.isdir(d):
+            files = sorted(f for f in os.listdir(d)
+                           if not f.startswith(".") and os.path.isfile(os.path.join(d, f))
+                           and f.lower().endswith(TABLE_EXT))
+        if files != self._local_tables:
+            self._local_tables = files
+            self._refresh_table_combos()
+
+    def table_choices(self) -> list[str]:
+        return sorted(set(self._local_tables) | set(self._cluster_tables))
+
+    def _refresh_table_combos(self):
+        items = self.table_choices()
+        for r in range(self.table.rowCount()):
+            for f in TABLE_FIELDS:
+                cb = self.table.cellWidget(r, COL[f])
+                if isinstance(cb, W.QComboBox):
+                    cur = cb.currentText()
+                    cb.blockSignals(True)
+                    cb.clear()
+                    cb.addItems(items)
+                    cb.setCurrentText(cur)
+                    cb.blockSignals(False)
+
+    def _list_cluster_tables(self):
+        if self.settings_getter is None or (self.worker and self.worker.isRunning()):
+            return
+        cs = self.settings_getter()
+        if not cs.login_host.strip():
+            W.QMessageBox.information(self, "Cluster tables",
+                                      "Set the login host in the Cluster tab first.")
+            return
+        self.b_ctab.setEnabled(False)
+        self.b_ctab.setText("Listing …")
+
+        def done(res):
+            self.b_ctab.setEnabled(True)
+            self.b_ctab.setText("List cluster tables")
+            if res is None:
+                W.QMessageBox.warning(self, "Cluster tables",
+                                      "Could not list the table store, see the Cluster tab "
+                                      "settings (Table store on cluster).")
+                return
+            self._cluster_tables = [f for f in res if f.lower().endswith(TABLE_EXT)]
+            self._refresh_table_combos()
+            W.QMessageBox.information(
+                self, "Cluster tables",
+                f"{len(self._cluster_tables)} table files in {cs.expand(cs.table_store)}. "
+                "Pick them in the EOS/opacity file columns.")
+
+        self.worker = _Worker(lambda log: cluster.list_tables(cs, log))
+        self.worker.finished_with.connect(done)
+        self.worker.start()
+
+    def _table_changed(self, cb: W.QComboBox, field: str):
+        """Picking an EOS table also sets the opacity file if it was the same file."""
+        prev = cb.property("prev") or ""
+        cur = cb.currentText()
+        cb.setProperty("prev", cur)
+        if field == "eos_table" and not self._loading:
+            row = next((r for r in range(self.table.rowCount())
+                        if self.table.cellWidget(r, COL["eos_table"]) is cb), -1)
+            op = self.table.cellWidget(row, COL["op_file"]) if row >= 0 else None
+            if isinstance(op, W.QComboBox) and op.currentText() in ("", prev):
+                op.setCurrentText(cur)
+        self._emit()
 
     # library ----------------------------------------------------------
     def _reload_lib(self, select: str | None = None):
@@ -549,6 +683,7 @@ class MaterialTab(W.QWidget):
     def _emit(self):
         if not self._loading:
             self._refresh_bg()
+            self._apply_auto()
             self._sync_AZ()
             self.changed.emit()
 
@@ -582,6 +717,15 @@ class MaterialTab(W.QWidget):
                 cb = W.QCheckBox()
                 cb.setChecked(bool(val))
                 cb.stateChanged.connect(lambda *_: self._emit())
+                self.table.setCellWidget(r, c, cb)
+            elif f in TABLE_FIELDS:
+                cb = W.QComboBox()
+                cb.setEditable(True)
+                cb.addItems(self.table_choices())
+                cb.setCurrentText(str(val))
+                cb.setProperty("prev", str(val))
+                cb.setMinimumContentsLength(16)
+                cb.currentTextChanged.connect(lambda *_, cb=cb, f=f: self._table_changed(cb, f))
                 self.table.setCellWidget(r, c, cb)
             elif f in COMBO_FIELDS:
                 cb = W.QComboBox()
@@ -644,11 +788,17 @@ class MaterialTab(W.QWidget):
         self.bg.blockSignals(False)
 
     def load(self, p: Project):
+        self._loading = True
+        self.auto.setChecked(p.auto_names)
+        self._loading = False
         self.table.setRowCount(0)
         for m in p.materials:
             self.add(copy.deepcopy(m))
         self._refresh_bg()
+        self.bg.blockSignals(True)
         self.bg.setCurrentText(p.background)
+        self.bg.blockSignals(False)
+        self._apply_auto()
 
     def _material(self, r: int) -> Material:
         m = Material()
@@ -677,6 +827,7 @@ class MaterialTab(W.QWidget):
     def store(self, p: Project):
         p.materials = [self._material(r) for r in range(self.table.rowCount())]
         p.background = self.bg.currentText()
+        p.auto_names = self.auto.isChecked()
 
 
 # ----------------------------------------------------------------- region tab
@@ -817,6 +968,20 @@ class RegionTab(W.QWidget):
             self.add(copy.deepcopy(reg))
         self._emit()
 
+    def rename_materials(self, mp: dict):
+        """Follow renamed species (old -> new) in the region table."""
+        names = self.material_names()
+        self._loading = True
+        for r in range(self.table.rowCount()):
+            cb = self.table.cellWidget(r, 0)
+            new = mp.get(cb.currentText(), cb.currentText())
+            cb.blockSignals(True)
+            cb.clear()
+            cb.addItems(names)
+            cb.setCurrentText(new)
+            cb.blockSignals(False)
+        self._loading = False
+
     def refresh_materials(self):
         """Update material combo boxes after materials changed."""
         names = self.material_names()
@@ -863,6 +1028,12 @@ class LaserTab(W.QWidget):
         self.maxrays.setRange(1, 10_000_000)
         top.addRow(self.enabled)
         top.addRow(self.l3d)
+        self.adjust = W.QCheckBox("Adjust beams to their target intensity "
+                                  "(ed_adjustBeamsTargetIntensity)")
+        self.adjust.setToolTip("FLASH rescales the ray powers so that I0 = P / area is reached "
+                               "in 1D, 2D cartesian and 2D cylindrical runs. Needed for the "
+                               "intensity mode outside 2D cylindrical geometry.")
+        top.addRow(self.adjust)
         top.addRow("3D-in-2D wedge angle [deg]", self.wedge)
         top.addRow("ed_maxRayCount", self.maxrays)
         v.addLayout(top)
@@ -989,6 +1160,7 @@ class LaserTab(W.QWidget):
             w.valueChanged.connect(lambda *_: self._store_beam())
         self.enabled.stateChanged.connect(lambda *_: self.changed.emit())
         self.l3d.stateChanged.connect(lambda *_: self.changed.emit())
+        self.adjust.stateChanged.connect(lambda *_: self.changed.emit())
         self.wedge.editingFinished.connect(self.changed)
         self.maxrays.valueChanged.connect(lambda *_: self.changed.emit())
 
@@ -1209,6 +1381,7 @@ class LaserTab(W.QWidget):
         self.blockSignals(True)
         self.enabled.setChecked(lz.enabled)
         self.l3d.setChecked(lz.laser3Din2D)
+        self.adjust.setChecked(lz.adjust_target_intensity)
         self.wedge.setValue(lz.wedge_angle)
         self.maxrays.setValue(lz.max_ray_count)
         self.pulses = copy.deepcopy(lz.pulses)
@@ -1224,6 +1397,7 @@ class LaserTab(W.QWidget):
         lz = p.laser
         lz.enabled = self.enabled.isChecked()
         lz.laser3Din2D = self.l3d.isChecked()
+        lz.adjust_target_intensity = self.adjust.isChecked()
         lz.wedge_angle = self.wedge.value()
         lz.max_ray_count = self.maxrays.value()
         lz.pulses = copy.deepcopy(self.pulses)
@@ -1416,6 +1590,7 @@ class ClusterTab(W.QWidget):
         add("user", "User name", "e.g. lwegert")
         add("ssh_options", "Extra ssh options")
         add("flash_dir", "FLASH directory", "~/FLASH4.8")
+        add("site", "FLASH site (-site=)", "empty: the login host, e.g. virgo4.hpc.gsi.de")
         add("build_library", "Build library", "/u/USER/WorkDirectory/flash_builds")
         add("sim_base", "Simulation folder",
             "optional, e.g. /u/USER/WorkDirectory/Simulations (linked into SimulationMain)")
@@ -2117,6 +2292,8 @@ class MainWindow(W.QMainWindow):
         self.out = OutputTab()
         self.cluster = ClusterTab(self.project)
         self.files = FilesTab(self.cluster.settings)
+        self.mats.settings_getter = self.cluster.settings
+        self.mats.renamed.connect(self.regs.rename_materials)
         self.jobs = JobsTab(self.cluster.settings)
         self.cluster.job_submitted.connect(self.jobs.refresh)
         for w, t in ((self.mesh, "Domain && mesh"), (self.mats, "Materials"),
@@ -2215,6 +2392,7 @@ class MainWindow(W.QMainWindow):
         return p
 
     def refresh(self):
+        self.mats.set_local_table_dir(self.out.tables.text())
         p = self.project()
         problems = p.validate()
         self.preview.show_project(p)

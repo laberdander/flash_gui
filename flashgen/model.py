@@ -263,6 +263,9 @@ class Laser:
     laser3Din2D: bool = True
     wedge_angle: float = 0.1
     use_laser_io: bool = True
+    # FLASH rescales the ray powers so that the beam reaches its 3D target intensity
+    # (I0 = P / area) in 1D, 2D cartesian and 2D cylindrical runs alike
+    adjust_target_intensity: bool = True
     pulses: list[Pulse] = field(default_factory=lambda: [Pulse()])
     beams: list[Beam] = field(default_factory=lambda: [Beam()])
 
@@ -331,6 +334,11 @@ class Job:
     build: str = ""
 
 
+def auto_material_name(k: int) -> str:
+    """0 -> mata, 1 -> matb, ... 25 -> matz, 26 -> ma00, ..."""
+    return "mat" + chr(ord("a") + k) if k < 26 else f"ma{k - 26:02d}"
+
+
 @dataclass
 class Project:
     sim_name: str = "MyLaserSlab"
@@ -344,8 +352,33 @@ class Project:
     job: Job = field(default_factory=Job)
     # raw "name = value" lines appended to flash.par (expert overrides)
     extra_par: dict[str, Any] = field(default_factory=dict)
+    # species names set automatically: background "cham", the others mata, matb, ...
+    auto_names: bool = True
+    # FLASH site (./setup -site=...), set from the cluster settings for cluster builds
+    site: str = ""
 
     # ------------------------------------------------------------ helpers
+    def auto_name_map(self) -> dict[str, str]:
+        """{old name: automatic name} for all materials (background -> cham)."""
+        out, k = {}, 0
+        for m in self.materials:
+            if m.name == self.background:
+                out[m.name] = "cham"
+            else:
+                out[m.name] = auto_material_name(k)
+                k += 1
+        return out
+
+    def apply_auto_names(self) -> dict[str, str]:
+        """Rename materials (and the regions/background using them). Returns the map."""
+        mp = self.auto_name_map()
+        for m in self.materials:
+            m.name = mp[m.name]
+        for r in self.regions:
+            r.material = mp.get(r.material, r.material)
+        self.background = mp.get(self.background, self.background)
+        return mp
+
     def material(self, name: str) -> Material:
         for m in self.materials:
             if m.name == name:
@@ -449,9 +482,9 @@ class Project:
                 elif len({round(b.area(), 30) for b in beams}) > 1:
                     err.append(f"Pulse {i}: intensity mode, but the beams using it have "
                                "different spot sizes. Use one pulse per beam.")
-                if not cyl:
-                    err.append(f"Pulse {i}: intensity mode is only supported in 2D cylindrical "
-                               "geometry (3D-in-2D ray trace), give the power instead.")
+                if not cyl and not self.laser.adjust_target_intensity:
+                    err.append(f"Pulse {i}: intensity mode outside 2D cylindrical geometry "
+                               "needs ed_adjustBeamsTargetIntensity (Laser tab).")
         for i, b in enumerate(self.laser.beams, 1):
             if not 1 <= b.pulse <= npulse:
                 err.append(f"Beam {i}: pulse {b.pulse} does not exist.")
@@ -475,7 +508,10 @@ class Project:
         for b in (d.get("laser") or {}).get("beams") or []:
             if "placement" not in b and ("lens" in b or "target" in b):
                 b["placement"] = "manual"
-        return _from_plain(cls, d)
+        p = _from_plain(cls, d)
+        if p.auto_names:
+            p.apply_auto_names()
+        return p
 
     def save(self, path: str) -> None:
         with open(path, "w", encoding="utf-8") as f:

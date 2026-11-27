@@ -34,6 +34,14 @@ Command line (no GUI):
   (type a formula such as `C5H8O2` or pick elements). Mean A and Z are
   computed as atom-fraction weighted means and written together with
   `ms_<name>ZElems_i`, `AElems_i`, `Fractions_i`, `NumElems`.
+- **Species names** are set automatically: the background material is `cham`,
+  the others are `mata`, `matb`, `matc`, … in table order. Use the Label column
+  for your own names. Untick "Automatic species names" to type them yourself.
+  Neutral names also make flash4 builds reusable across projects.
+- **EOS/opacity files** are picked from a list: the files in the local table
+  folder (Output tab) and, after "List cluster tables", the table store on the
+  cluster (Cluster tab). Choosing an EOS table also sets the opacity file if it
+  was the same file before. You can still type any name.
 - **Library:** built-in entries plus your own. "Save selected to library"
   stores a material in `~/.flashgen/materials.yaml` (marked ★ in the list).
 - **Tables on the cluster:** in the Output tab, set "Table folder on the
@@ -45,7 +53,7 @@ Where a material ends up:
 
 | Place | What |
 |---|---|
-| setup line | `species=cham,targ,...` |
+| setup line | `species=cham,mata,...` |
 | Config | `sim_rho<Name>`, `sim_tele<Name>`, `sim_tion<Name>`, `sim_trad<Name>`, `DATAFILES` |
 | Simulation_data | constant `SIM_MAT_<NAME>`, state arrays |
 | Simulation_init | reads the runtime parameters, links them to `<NAME>_SPEC` |
@@ -66,8 +74,11 @@ Where a material ends up:
 - **Power or peak intensity:** each pulse is given either as power [W] (what
   FLASH wants) or as peak intensity I0 [W/cm²]. Intensities are converted with
   P = I0 · A, where A is the integral of exp(−[(x/Rx)² + (y/Ry)²]^γ) over the
-  target ellipse (FLASH only launches rays inside the target semi-axes). Only
-  in 2D cylindrical geometry (3D-in-2D ray trace).
+  target ellipse (FLASH only launches rays inside the target semi-axes).
+- **ed_adjustBeamsTargetIntensity = .true.** is written by default (checkbox in
+  the Laser tab): FLASH then rescales the ray powers so that the beam reaches
+  I0 = P / A in 1D, 2D cartesian and 2D cylindrical runs alike, so the
+  intensity mode works in every geometry.
 
 Geometry values (`sim_reg<i>_xmin` …) and material start values are runtime
 parameters, so they can be changed in `flash.par` without recompiling. A new
@@ -136,6 +147,10 @@ only") skips the node copy and lets flash.par name the tables without a path.
 Requirements: an OpenSSH client and key-based login to the jump host and the
 login node (see below), because ssh runs with `BatchMode=yes` and cannot ask
 for a password.
+
+The setup line of a cluster build gets `-site=<site>` (Cluster tab "FLASH
+site"; empty = the login host, e.g. `-site=virgo4.hpc.gsi.de`), so FLASH uses
+the compiler settings in `sites/<site>/Makefile.h`.
 
 ### Build library (reuse flash4)
 

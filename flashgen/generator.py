@@ -54,6 +54,8 @@ def setup_command(p: Project) -> str:
     if m.ndim >= 2:
         parts.append(f"-nyb={m.nyb}")
     parts.append("+hdf5typeio")
+    if p.site.strip():
+        parts.append(f"-site={p.site.strip()}")
     parts.append("species=" + ",".join(mat.name for mat in p.materials))
     parts.append("+mtmmmt")
     if p.laser.enabled:
@@ -523,6 +525,8 @@ def make_par(p: Project) -> str:
         if lz.use_laser_io:
             kv("ed_laserIOMaxNumberOfPositions", 10000)
             kv("ed_laserIOMaxNumberOfRays", 128)
+        L.append("")
+        kv("ed_adjustBeamsTargetIntensity", lz.adjust_target_intensity)
         L.append("")
         kv("ed_numberOfPulses", len(lz.pulses))
         for ip, pu in enumerate(lz.pulses, 1):

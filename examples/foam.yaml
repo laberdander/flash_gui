@@ -91,6 +91,7 @@ laser:
   laser3Din2D: true
   wedge_angle: 0.1
   use_laser_io: true
+  adjust_target_intensity: true
   pulses:
   - times:
     - 0.0
@@ -191,3 +192,5 @@ job:
   tables_location: node_tmp
   build: ''
 extra_par: {}
+auto_names: true
+site: ''
