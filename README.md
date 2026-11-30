@@ -89,6 +89,9 @@ The mode (`sim_sesNegMode`) and the common grid size (`sim_sesGridPoints`, FLASH
 100, default here 300) are runtime parameters, so one flash4 build runs all modes:
 change them in flash.par to compare. The reader also detects the number format of
 the file (E15.8 or E22.15) on its own.
+For every table it writes a line like
+`[SESAME] material 3717 table 303 mode strict: T_min = 5.8024E+03 K = 5.0001E-01 eV (19 of 50 T rows removed)`
+to the FLASH log file (`<basenm>.log`) and to stdout, so the cut temperature of a run is kept.
 
 ## Laser
 

@@ -583,7 +583,8 @@ use Logfile_interface, ONLY : Logfile_stampMessage
 
 		integer :: specie, specie_ntemp, specie_ndens
 		integer :: current_position, total_length
-		integer :: lowerTempIndex, io_list
+		integer :: lowerTempIndex, io_list, ntempRead
+		character (len = 200) :: logMsg
 		character (len = 26) :: filename_original
 		character (len = 33) :: dE_over_dT_original
 		character (len = 34) :: dE_over_dT_sanitized
@@ -663,6 +664,7 @@ use Logfile_interface, ONLY : Logfile_stampMessage
 			!        (removing room temperature) while negative pressures remained up to
 			!        5372 K at rho ~ 0.8-0.95 g/cc. sanitizeTables keeps every T > 0 row,
 			!        floors negative (tension) pressures and shifts energies positive.
+			ntempRead = specie_ntemp
 			select case (trim(sesNegMode))
 			case ("flash")
 				lowerTempIndex = negativeCheck(specie_pressures, specie_energies, specie_ndens, specie_ntemp, .false.)
@@ -682,6 +684,15 @@ use Logfile_interface, ONLY : Logfile_stampMessage
 							   specie_densities, specie_ndens, specie_ntemp,   &
 							   sanitized_specie_T, sanitized_specie_P, sanitized_specie_E)
 			end select
+
+			! PATCH: record where the table starts in the FLASH log file (.log),
+			!        e.g. the cut temperature of the "strict" mode
+			write(logMsg, '(A,I6,A,I3,A,A,A,ES11.4,A,ES11.4,A,I3,A,I3,A)') &
+				'[SESAME] material ', MATID, ' table ', specie, ' mode ', trim(sesNegMode), &
+				': T_min = ', sanitized_specie_T(1), ' K = ', sanitized_specie_T(1)/11604.518, &
+				' eV (', ntempRead - specie_ntemp, ' of ', ntempRead, ' T rows removed)'
+			call Logfile_stampMessage(trim(logMsg))
+			print '(A)', ' '//trim(logMsg)
 
 			deallocate(specie_testarray)
 
