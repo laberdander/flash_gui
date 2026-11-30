@@ -186,7 +186,8 @@ only") skips the node copy and lets flash.par name the tables without a path.
 
 Requirements: an OpenSSH client and key-based login to the jump host and the
 login node (see below), because ssh runs with `BatchMode=yes` and cannot ask
-for a password.
+for a password. The jump host is skipped automatically when the GUI already
+runs on it (e.g. started on lxpool.gsi.de).
 
 The setup line of a cluster build gets `-site=<site>` (Cluster tab "FLASH
 site"; empty = the login host, e.g. `-site=virgo4.hpc.gsi.de`), so FLASH uses
@@ -231,6 +232,22 @@ The Files tab shows the files exactly as they are uploaded to the cluster
 (table paths in flash.par from the Cluster tab settings, plus `flash-job.sh`);
 **Generate files …** writes the same version. Switch the preview to "Local" to
 get the files as set in the Output tab instead.
+
+### SSH login
+
+**Login fails in the GUI but works in a terminal?** The GUI's ssh runs with the
+environment of the process that started the GUI. When **Test connection** fails
+with "Permission denied", the log shows a diagnosis: which `ssh` binary is used,
+`SSH_AUTH_SOCK` (ssh agent, needed for a key with a passphrase), `KRB5CCNAME` /
+Kerberos ticket, and the keys `ssh -v` offers. Compare it with the terminal
+(`type -a ssh; ssh -V; echo $SSH_AUTH_SOCK; klist`). Common causes:
+
+- the GUI was started from another shell, a desktop launcher or a container,
+  without the terminal's ssh agent or Kerberos ticket: start it from the terminal
+  where `ssh -o BatchMode=yes <user>@<login host> hostname` works
+- the Python environment (e.g. conda) brings its own `ssh`, which does not read
+  `/etc/ssh/ssh_config` and may lack Kerberos. A plain `ssh` from inside the
+  Python environment is replaced by `/usr/bin/ssh` automatically.
 
 ### SSH keys on Windows
 

@@ -11,13 +11,15 @@ that runs on the login node, so they can be run one by one or all at once:
   tables      EOS/opacity tables into the run folder
   submit      cd <run folder> && ./flash-job.sh submit -c ... -r ... -m ... -q ...
 
-Everything runs over plain `ssh` (ProxyCommand for the jump host), so the keys / agent /
-~/.ssh/config of the user are used. Connection settings are personal and stored in
+Everything runs over plain `ssh` (ProxyCommand for the jump host, skipped when the GUI
+already runs on it), so the keys / agent / Kerberos ticket / ~/.ssh/config of the user are
+used. Connection settings are personal and stored in
 ~/.flashgen/cluster.yaml; job settings (cores, queue, time) belong to the project.
 """
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 import io
 import json
@@ -25,7 +27,9 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
+import sys
 import tarfile
 import tempfile
 from dataclasses import dataclass
@@ -344,7 +348,7 @@ def list_builds(s: ClusterSettings, log: Callable[[str], None]) -> list[dict] | 
     cmd = (f"for d in $(ls -1dt {lib}/*/ 2>/dev/null); do "
            "if [ -f \"$d/build.json\" ] && [ -x \"$d/flash4\" ]; then "
            "echo \"@@BUILD $d\"; cat \"$d/build.json\"; echo; fi; done; echo @@END")
-    rc, out = _run(ssh_argv(s, cmd), None, lambda _l: None)
+    rc, out = _ssh(s, cmd, None, lambda _l: None)
     if rc != 0 or "@@END" not in out:
         log(out.strip() or f"ssh failed (exit code {rc})")
         return None
@@ -493,29 +497,126 @@ def filter_plan(steps: list[RemoteStep], groups: Steps) -> list[RemoteStep]:
 FORCED_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
 
 
-def _ssh_exe(s: ClusterSettings) -> str:
-    exe = shlex.split(s.ssh_command, posix=os.name != "nt")[0]
-    return shutil.which(exe) or exe
+def _split(cmd: str) -> list[str]:
+    return shlex.split(cmd, posix=os.name != "nt")
+
+
+def _ssh_cmd(s: ClusterSettings) -> list[str]:
+    """ssh command line. A plain "ssh" that comes from the Python environment the GUI
+    runs in (e.g. conda's openssh package) is replaced by the system ssh: it does not
+    read /etc/ssh/ssh_config and may lack Kerberos (GSSAPI), so it can fail where the
+    ssh of a normal terminal logs in fine."""
+    cmd = _split(s.ssh_command)
+    if os.name != "nt" and cmd == ["ssh"]:
+        found = os.path.realpath(shutil.which("ssh") or "")
+        env_dirs = {os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix),
+                    os.path.realpath(os.environ.get("CONDA_PREFIX", "") or sys.prefix)}
+        system_dirs = ("/usr/", "/bin/")
+        if (found and not found.startswith(system_dirs)
+                and any(found.startswith(d + os.sep) for d in env_dirs)):
+            for system in ("/usr/bin/ssh", "/bin/ssh"):
+                if os.path.exists(system):
+                    return [system]
+    return cmd
+
+
+def _host_of(spec: str) -> str:
+    """'user@host:port' or 'user@host' -> 'host'."""
+    return spec.strip().rsplit("@", 1)[-1].split(":")[0].strip().lower()
+
+
+@functools.lru_cache(maxsize=None)
+def is_this_host(spec: str) -> bool:
+    """True if spec (e.g. 'user@lxpool.gsi.de') names the machine the GUI runs on.
+
+    lxpool.gsi.de is a pool alias for several machines, so names alone are not enough:
+    also compare the addresses the alias resolves to with our own."""
+    host = _host_of(spec)
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        own = {socket.gethostname().lower(), socket.getfqdn().lower()}
+        if host in own:
+            return True
+        mine = set(socket.gethostbyname_ex(socket.getfqdn())[2])
+        theirs = set(socket.gethostbyname_ex(host)[2])
+    except OSError:
+        return False
+    return bool({a for a in mine & theirs if not a.startswith("127.")})
+
+
+def jump_host(s: ClusterSettings) -> str:
+    """The jump host to use: none if empty or if the GUI already runs on it."""
+    j = s.jump_host.strip()
+    return "" if not j or is_this_host(j) else j
 
 
 def ssh_argv(s: ClusterSettings, remote_cmd: str) -> list[str]:
-    argv = (shlex.split(s.ssh_command, posix=os.name != "nt") + FORCED_OPTIONS
-            + shlex.split(s.ssh_options, posix=os.name != "nt"))
-    if s.jump_host.strip():
+    cmd = _ssh_cmd(s)
+    argv = cmd + FORCED_OPTIONS + _split(s.ssh_options)
+    j = jump_host(s)
+    if j:
         # ProxyCommand instead of -J: options given with -o are not passed on to the
         # jump connection by -J, so it could still hang on a password prompt there.
-        exe = _ssh_exe(s)
+        exe = shutil.which(cmd[0]) or cmd[0]
         if " " in exe:
             exe = f'"{exe}"'
-        argv += ["-o", f"ProxyCommand={exe} {' '.join(FORCED_OPTIONS)} -W %h:%p "
-                       f"{s.jump_host.strip()}"]
+        argv += ["-o", f"ProxyCommand={exe} {' '.join(FORCED_OPTIONS)} -W %h:%p {j}"]
     argv += [s.target(), remote_cmd]
     return argv
 
 
+def diagnose(s: ClusterSettings, log: Callable[[str], None]) -> None:
+    """After a failed login: show what the GUI's ssh sees (binary, environment, which
+    keys it offers), to compare with the terminal where ssh works."""
+    argv = ssh_argv(s, "true")
+    exe = shutil.which(argv[0]) or argv[0]
+    log("--- ssh diagnosis (compare with the terminal where ssh works) ---")
+    try:
+        ver = subprocess.run([exe, "-V"], capture_output=True, text=True, timeout=10)
+        version = (ver.stderr or ver.stdout).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        version = str(e)
+    log(f"ssh binary      : {exe}  ({version})   terminal: type -a ssh; ssh -V")
+    try:
+        import getpass
+        who = getpass.getuser()
+    except Exception:          # noqa: BLE001
+        who = "?"
+    log(f"local user/HOME : {who}  {os.path.expanduser('~')}")
+    for var in ("SSH_AUTH_SOCK", "KRB5CCNAME", "LD_LIBRARY_PATH", "SSH_ASKPASS"):
+        val = os.environ.get(var)
+        note = ""
+        if var == "SSH_AUTH_SOCK" and val and not os.path.exists(val):
+            note = "  (socket does not exist: agent gone)"
+        log(f"{var:<16}: {val if val else '(not set)'}{note}")
+    if shutil.which("klist"):
+        rc = subprocess.run(["klist", "-s"], stdin=subprocess.DEVNULL, timeout=10).returncode
+        log(f"Kerberos ticket : {'yes' if rc == 0 else 'none (klist -s failed)'}")
+    log("ssh -v (authentication part):")
+    keys = re.compile(r"configuration data|identity file|Offering|Trying private key|"
+                      r"Will attempt|Authentications that can continue|Server accepts|"
+                      r"Next authentication|gssapi|No more authentication|"
+                      r"Authenticated to|Permission denied|agent|passphrase|ProxyCommand",
+                      re.I)
+    try:
+        r = subprocess.run(argv[:1] + ["-v"] + argv[1:], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=40)
+        for line in (r.stderr or "").splitlines():
+            if keys.search(line):
+                log("  " + line)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"  ssh -v failed: {e}")
+    log("--- end of diagnosis ---")
+
+
 HINTS = [
-    ("Permission denied", "ssh could not log in without a password. Set up key login for the "
-     "jump host and the login node (see README, 'SSH keys on Windows')."),
+    ("Permission denied", "ssh could not log in without a password. If the same command works "
+     "in a terminal, start the GUI from that terminal and compare the diagnosis below with it "
+     "(ssh binary, SSH_AUTH_SOCK for a key with passphrase, Kerberos ticket). Otherwise set up "
+     "key login (see README, 'SSH login')."),
     ("Host key verification failed", "The host key is unknown or has changed. Connect once by "
      "hand in a terminal (ssh <host>), check the fingerprint and answer 'yes'."),
     ("REMOTE HOST IDENTIFICATION HAS CHANGED", "The stored host key does not match. Verify the "
@@ -575,8 +676,18 @@ def _run(argv, stdin: bytes | None, log: Callable[[str], None]) -> tuple[int, st
     return rc, out
 
 
+def _ssh(s: ClusterSettings, remote_cmd: str, stdin: bytes | None,
+         log: Callable[[str], None]) -> tuple[int, str]:
+    """Run remote_cmd on the login node (bash -s reads the script from stdin)."""
+    return _run(ssh_argv(s, remote_cmd), stdin, log)
+
+
 def test_connection(s: ClusterSettings, log: Callable[[str], None]) -> bool:
-    rc, _ = _run(ssh_argv(s, "echo connected to $(hostname) as $(whoami)"), None, log)
+    if s.jump_host.strip() and not jump_host(s):
+        log(f"(already on the jump host {s.jump_host.strip()}: connecting directly)")
+    rc, out = _ssh(s, "echo connected to $(hostname) as $(whoami)", None, log)
+    if rc != 0 and "permission denied" in out.lower():
+        diagnose(s, log)
     return rc == 0
 
 
@@ -585,9 +696,9 @@ def run_step(st: RemoteStep, p: Project, s: ClusterSettings,
     """Run one step. p must be for_cluster(p, s). Returns {"ok", "job_id", "output"}."""
     log(f"\n=== [flashgen] {st.title}")
     if st.upload:
-        rc, out = _run(ssh_argv(s, st.script), _stage_tar(p, s), log)
+        rc, out = _ssh(s, st.script, _stage_tar(p, s), log)
     else:
-        rc, out = _run(ssh_argv(s, "bash -s"), st.script.encode(), log)
+        rc, out = _ssh(s, "bash -s", st.script.encode(), log)
     m = re.search(r"Submitted batch job (\d+)", out)
     st.status = "ok" if rc == 0 else "failed"
     if rc != 0:
@@ -619,8 +730,8 @@ def run_workflow(p: Project, s: ClusterSettings, steps: Steps, run_name: str,
 
 def job_status(s: ClusterSettings, job_id: str, log: Callable[[str], None]) -> None:
     jid = shlex.quote(job_id)
-    _run(ssh_argv(s, f"squeue -j {jid} 2>/dev/null || true; "
-                     f"sacct -j {jid} --format=JobID,JobName,State,Elapsed,NNodes 2>/dev/null || true"),
+    _ssh(s, f"squeue -j {jid} 2>/dev/null || true; "
+            f"sacct -j {jid} --format=JobID,JobName,State,Elapsed,NNodes 2>/dev/null || true",
          None, log)
 
 
@@ -729,7 +840,7 @@ def job_info(s: ClusterSettings, jobs: list[JobRecord],
     """Slurm state and the last FLASH step of every job, in one ssh call."""
     if not jobs:
         return {}
-    rc, out = _run(ssh_argv(s, "bash -s"), _info_script(jobs).encode(), lambda _l: None)
+    rc, out = _ssh(s, "bash -s", _info_script(jobs).encode(), lambda _l: None)
     if rc != 0:
         log(out.strip() or f"ssh failed (exit code {rc})")
         for h in explain(out):
@@ -739,20 +850,20 @@ def job_info(s: ClusterSettings, jobs: list[JobRecord],
 
 
 def cancel_job(s: ClusterSettings, job_id: str, log: Callable[[str], None]) -> bool:
-    rc, _ = _run(ssh_argv(s, f"scancel {shlex.quote(job_id)} && echo cancelled job {shlex.quote(job_id)}"),
+    rc, _ = _ssh(s, f"scancel {shlex.quote(job_id)} && echo cancelled job {shlex.quote(job_id)}",
                  None, log)
     return rc == 0
 
 
 def tail_file(s: ClusterSettings, path: str, lines: int,
               log: Callable[[str], None]) -> None:
-    _run(ssh_argv(s, f"tail -n {int(lines)} {shlex.quote(path)}"), None, log)
+    _ssh(s, f"tail -n {int(lines)} {shlex.quote(path)}", None, log)
 
 
 def list_tables(s: ClusterSettings, log: Callable[[str], None]) -> list[str] | None:
     """File names in the table store on the cluster."""
     d = shlex.quote(s.expand(s.table_store).rstrip("/"))
-    rc, out = _run(ssh_argv(s, f"ls -1p {d} && echo @@END"), None, lambda _l: None)
+    rc, out = _ssh(s, f"ls -1p {d} && echo @@END", None, lambda _l: None)
     if rc != 0 or "@@END" not in out:
         log(out.strip() or f"ssh failed (exit code {rc})")
         return None
