@@ -81,11 +81,12 @@ happens to negative pressures/energies (cold, stretched matter) in the table:
 | mode | what it does | Al 3717 |
 |---|---|---|
 | `strict` | removes every temperature row up to the highest T with a negative P or E at any density | table starts at 5802 K; colder matter is clamped to that row |
-| `zero` | keeps every T > 0 row, sets negative P and E to 0 | keeps room temperature; tension becomes P = 0 |
+| `ideal` | keeps every T > 0 row, raises the ion pressure to at least the ideal-gas value rho·R·T/A, shifts E by a constant to make it ≥ 0 | keeps room temperature; no zero or negative pressure anywhere |
+| `zero` | like `ideal`, but negative P becomes 0 | P = 0 over most of the expanding region below ~1 eV, so the sound speed vanishes there; this crashed a 2D run (NaN, Newton-Raphson failure) |
 | `flash` | original FLASH 4.8 cut (for comparison) | cut at 580 K, 388 negative pressures remain |
 
 The mode (`sim_sesNegMode`) and the common grid size (`sim_sesGridPoints`, FLASH uses
-100, default here 300) are runtime parameters, so one flash4 build runs all three modes:
+100, default here 300) are runtime parameters, so one flash4 build runs all modes:
 change them in flash.par to compare. The reader also detects the number format of
 the file (E15.8 or E22.15) on its own.
 

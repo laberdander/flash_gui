@@ -38,9 +38,10 @@ def table_type_from_file(fname: str) -> str | None:
     return TABLE_TYPE_BY_EXT.get(ext)
 # what the patched SESAME reader does with negative P/E (solid/tension region):
 #   strict = drop every T row up to the highest T with a negative entry at any density
-#   zero   = keep all T > 0 rows, set negative P and E to zero
+#   ideal  = keep all T > 0 rows, floor ion pressure at the ideal-gas value rho*R*T/A
+#   zero   = keep all T > 0 rows, set negative P to zero (P = 0 regions: c_s = 0, can give NaN)
 #   flash  = original FLASH 4.8 cut (leaves negative pressures), for comparison
-SES_NEG_MODES = ["strict", "zero", "flash"]
+SES_NEG_MODES = ["strict", "ideal", "zero", "flash"]
 # valid ed_gridType values (laser ray grid inside the beam cross section)
 ED_GRID_TYPES = {1: ["regular1D", "statistical1D"],
                  2: ["rectangular2D", "square2D", "delta2D", "radial2D", "statistical2D"]}

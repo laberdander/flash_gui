@@ -47,7 +47,11 @@
 !! simulation Config by flashgen):
 !!   sim_sesNegMode    "strict" : remove every T row up to the highest T with a negative
 !!                                P or E at any density (corrected FLASH cut)
-!!                     "zero"   : keep all T > 0 rows, set negative P and E to zero
+!!                     "zero"   : keep all T > 0 rows, set negative P to zero and shift
+!!                                E by a constant so it is >= 0 (keeps c_v unchanged)
+!!                     "ideal"  : like "zero", but ion (303) pressures are floored at the
+!!                                ideal-gas ion pressure rho*R*T/A instead of 0, so the
+!!                                sound speed never vanishes (recommended over "zero")
 !!                     "flash"  : original FLASH 4.8 behaviour (for comparison)
 !!   sim_sesGridPoints  points per axis of the common (rho, T) grid (FLASH: 100)
 !! The number format (E15.8 or E22.15) is detected from the file.
@@ -161,8 +165,9 @@ use Logfile_interface, ONLY : Logfile_stampMessage
     call RuntimeParameters_get("sim_sesNegMode", sesNegMode)
     call RuntimeParameters_get("sim_sesGridPoints", sesGridPoints)
     sesNegMode = adjustl(sesNegMode)
-    if (sesNegMode /= "strict" .and. sesNegMode /= "zero" .and. sesNegMode /= "flash") then
-        call Driver_abortFlash('[eos_tabReadSesameTables] ERROR: sim_sesNegMode must be strict, zero or flash')
+    if (sesNegMode /= "strict" .and. sesNegMode /= "zero" .and. &
+        sesNegMode /= "ideal" .and. sesNegMode /= "flash") then
+        call Driver_abortFlash('[eos_tabReadSesameTables] ERROR: sim_sesNegMode must be strict, zero, ideal or flash')
     end if
     print '(A,A,A,I5)', ' SESAME: sim_sesNegMode = ', trim(sesNegMode), ', grid points =', sesGridPoints
 
@@ -672,9 +677,9 @@ use Logfile_interface, ONLY : Logfile_stampMessage
 				call cutTables(specie, specie_pressures, specie_energies, specie_temperatures, &
 							   specie_densities, specie_ndens, specie_ntemp, lowerTempIndex,   &
 							   sanitized_specie_T, sanitized_specie_P, sanitized_specie_E)
-			case default   ! "zero"
+			case default   ! "zero" or "ideal"
 				call sanitizeTables(specie, specie_pressures, specie_energies, specie_temperatures, &
-							   specie_ndens, specie_ntemp,   &
+							   specie_densities, specie_ndens, specie_ntemp,   &
 							   sanitized_specie_T, sanitized_specie_P, sanitized_specie_E)
 			end select
 
@@ -832,13 +837,18 @@ use Logfile_interface, ONLY : Logfile_stampMessage
 	end subroutine cutTables
 
 	subroutine sanitizeTables(specie, pressures, energies, temperatures, &
-						 ndens, ntemp, sanitized_T, sanitized_P, sanitized_E)
+						 densities, ndens, ntemp, sanitized_T, sanitized_P, sanitized_E)
 
 	!***** PATCH: replacement for negativeCheck + cutTables
 	! - drops only temperature rows with T <= 0 (SESAME starts at T = 0 K)
 	! - floors negative pressures (tension / van der Waals region of the cold curve)
 	!   at pFloor; FLASH hydro has no material strength, so tension is unphysical here
-	! - shifts the energy table by a constant so that all entries are positive
+	!   "zero" : pFloor = 0
+	!   "ideal": pFloor = rho*R*T/A for the ion table 303 (0 for 304). With P = 0 over
+	!            a whole (rho, T) region the sound speed vanishes there and the hydro
+	!            produces NaN states (seen as Newton-Raphson failures in the EOS).
+	! - shifts the energy table by a constant so that all entries are >= 0. Clipping
+	!   E at 0 instead (first version of "zero") flattens E(T) and makes c_v jump.
 	!   (only energy differences matter physically)
 	! - enforces strictly increasing E(T) at fixed density, needed for the T(E) inversion
 	!*****
@@ -848,15 +858,16 @@ use Logfile_interface, ONLY : Logfile_stampMessage
 	integer, intent (IN) :: specie, ndens
 	integer, intent (inout) :: ntemp
 	real, dimension(ntemp), intent (IN) :: temperatures
+	real, dimension(ndens), intent (IN) :: densities     ! g/cc
 	real, dimension(ndens,ntemp), intent (IN) :: pressures, energies
 	real, dimension(:), allocatable, intent (OUT) :: sanitized_T
 	real, dimension(:,:), allocatable, intent (OUT) :: sanitized_P, sanitized_E
 
-	real, parameter :: pFloor = 0.0      ! erg/cc: negative pressures are set to zero
-	real, parameter :: eFloor = 0.0      ! erg/g : negative energies are set to zero
 	real, parameter :: eStep  = 1.0      ! erg/g : minimum increase of E between T rows
+	real, parameter :: RGAS   = 8.314462618e7   ! erg/(mol K)
 	integer :: startingIndex, newTemp, i, j, nFloored
-	real :: eShift
+	real :: eShift, pFloor
+	logical :: idealFloor
 
 		startingIndex = 1
 		do while (startingIndex < ntemp .and. temperatures(startingIndex) <= 0.0)
@@ -873,11 +884,21 @@ use Logfile_interface, ONLY : Logfile_stampMessage
 		sanitized_E(1:ndens, 1:newTemp) = energies(1:ndens, startingIndex:ntemp)
 		ntemp = newTemp
 
-		nFloored = count(sanitized_P < pFloor)
-		where (sanitized_P < pFloor) sanitized_P = pFloor
+		idealFloor = (trim(sesNegMode) == "ideal" .and. specie == 303 .and. A > 0.0)
+		nFloored = 0
+		do j = 1, newTemp
+			do i = 1, ndens
+				pFloor = 0.0
+				if (idealFloor) pFloor = densities(i) * RGAS * sanitized_T(j) / A
+				if (sanitized_P(i,j) < pFloor) then
+					sanitized_P(i,j) = pFloor
+					nFloored = nFloored + 1
+				end if
+			end do
+		end do
 
-		eShift = 0.0   ! not used any more: negative energies are clipped to zero
-		where (sanitized_E < eFloor) sanitized_E = eFloor
+		eShift = max(0.0, -minval(sanitized_E))
+		sanitized_E = sanitized_E + eShift
 
 		do i = 1, ndens
 			do j = 2, newTemp
@@ -887,8 +908,14 @@ use Logfile_interface, ONLY : Logfile_stampMessage
 
 		print '(A,I3,A,I3,A,ES12.5,A)', ' Table ', specie, ': kept ', newTemp, &
 			' temperatures, T_min =', sanitized_T(1), ' K'
-		print '(A,I3,A,I7,A)', ' Table ', specie, ': ', nFloored, &
-			' negative pressures set to zero'
+		if (idealFloor) then
+			print '(A,I3,A,I7,A)', ' Table ', specie, ': ', nFloored, &
+				' pressures raised to the ideal-gas ion pressure'
+		else
+			print '(A,I3,A,I7,A)', ' Table ', specie, ': ', nFloored, &
+				' negative pressures set to zero'
+		end if
+		print '(A,I3,A,ES12.5,A)', ' Table ', specie, ': energies shifted by', eShift, ' erg/g'
 
 	end subroutine sanitizeTables
 

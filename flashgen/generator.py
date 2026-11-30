@@ -128,7 +128,7 @@ def make_config(p: Project) -> str:
         a("")
     if p.uses_sesame():
         a("# SESAME EOS: patched reader eos_tabReadSesameTables.F90 in this folder")
-        a("D sim_sesNegMode negative SESAME P/E: strict (cut T rows), zero (clip), flash (original)")
+        a("D sim_sesNegMode negative SESAME P/E: strict (cut T rows), ideal (ion P >= ideal gas), zero (P<0 -> 0), flash (original)")
         a(f'PARAMETER sim_sesNegMode STRING "{p.physics.ses_neg_mode}"')
         a("D sim_sesGridPoints points per axis of the common SESAME (rho, T) grid")
         a(f"PARAMETER sim_sesGridPoints INTEGER {int(p.physics.ses_grid_points)}")
@@ -620,7 +620,7 @@ def make_par(p: Project) -> str:
     kv("smallx", float(ph.smallx))
     kv("eos_useLogTables", False)
     if p.uses_sesame():
-        L.append("# SESAME tables (patched reader): strict | zero | flash")
+        L.append("# SESAME tables (patched reader): strict | ideal | zero | flash")
         kv("sim_sesNegMode", p.physics.ses_neg_mode)
         kv("sim_sesGridPoints", int(p.physics.ses_grid_points))
 

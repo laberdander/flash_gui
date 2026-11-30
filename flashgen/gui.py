@@ -549,13 +549,16 @@ class MaterialTab(W.QWidget):
         sf = W.QFormLayout(self.ses_box)
         self.ses_mode = W.QComboBox()
         for m, txt in (("strict", "strict: cut temperatures until no negative P/E is left"),
-                       ("zero", "zero: keep all temperatures, set negative P/E to 0"),
+                       ("ideal", "ideal: keep all temperatures, ion P >= ideal gas"),
+                       ("zero", "zero: keep all temperatures, set negative P to 0"),
                        ("flash", "flash: original FLASH 4.8 cut (keeps negative pressures)")):
             self.ses_mode.addItem(txt, m)
         self.ses_mode.setToolTip(
             "Written to flash.par as sim_sesNegMode, so the modes can be compared with the\n"
             "same flash4 build. strict: Al 3717 starts at 5802 K, colder matter is clamped\n"
-            "to that temperature. zero: keeps room temperature; tension (P<0) becomes P=0.")
+            "to that temperature. ideal: keeps room temperature; the ion pressure is raised\n"
+            "to at least the ideal-gas value rho*R*T/A, so the sound speed never vanishes.\n"
+            "zero: like ideal but P<0 becomes P=0; large P=0 regions can crash the hydro.")
         self.ses_grid = W.QSpinBox()
         self.ses_grid.setRange(10, 2000)
         self.ses_grid.setToolTip("Points per axis of the common SESAME (rho, T) grid "
