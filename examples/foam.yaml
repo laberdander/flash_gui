@@ -91,6 +91,7 @@ laser:
   laser3Din2D: true
   wedge_angle: 0.1
   use_laser_io: true
+  adjust_target_intensity: true
   pulses:
   - times:
     - 0.0
@@ -166,9 +167,9 @@ output:
   log_file: foam.log
   run_comment: Foam target
   checkpoint_interval_time: 1.0
-  checkpoint_interval_step: 1000
+  checkpoint_interval_step: 0
   plot_interval_time: 1.0e-11
-  plot_interval_step: 100
+  plot_interval_step: 0
   plot_vars:
   - dens
   - depo
@@ -180,4 +181,16 @@ output:
   plot_materials: true
   tables_dir: ''
   cluster_table_dir: /tmp/lwegert
+  copy_datafiles: true
+job:
+  ntasks: 48
+  ranks_per_node: 24
+  mem_per_cpu: 2G
+  partition: debug
+  time: 0-00:10:00
+  job_name: ''
+  tables_location: node_tmp
+  build: ''
 extra_par: {}
+auto_names: true
+site: ''

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import os
 import posixpath
 import re
 from dataclasses import dataclass, field
@@ -23,7 +24,27 @@ MATERIAL_NAME_RE = re.compile(r"^[a-z][a-z0-9]{0,3}$")
 GEOMETRIES = {1: ["cartesian", "spherical"], 2: ["cartesian", "cylindrical"]}
 SHAPES = {1: ["layer"], 2: ["layer", "rect", "circle"]}
 EOS_TYPES = ["eos_tab", "eos_gam"]
-TABLE_TYPES = ["ionmix4", "ionmix6", "propaceos"]
+TABLE_TYPES = ["ionmix4", "ionmix6", "propaceos", "tops"]  # opacity and EOS tables
+EOS_TABLE_TYPES = TABLE_TYPES + ["sesame"]                 # SESAME only provides EOS
+# table type (FLASH SubType / FileType) from the file extension
+TABLE_TYPE_BY_EXT = {".cn4": "ionmix4", ".imx": "ionmix4", ".ionmix4": "ionmix4",
+                     ".cn6": "ionmix6", ".ionmix6": "ionmix6", ".prp": "propaceos",
+                     ".ses": "sesame", ".tops": "tops"}
+
+
+def table_type_from_file(fname: str) -> str | None:
+    """'al-imx-003.cn4' -> 'ionmix4', 'aluminum_3717.ses' -> 'sesame'; None if unknown."""
+    ext = os.path.splitext(fname.strip().lower())[1]
+    return TABLE_TYPE_BY_EXT.get(ext)
+# what the patched SESAME reader does with negative P/E (solid/tension region):
+#   strict = drop every T row up to the highest T with a negative entry at any density
+#   ideal  = keep all T > 0 rows, floor ion pressure at the ideal-gas value rho*R*T/A
+#   zero   = keep all T > 0 rows, set negative P to zero (P = 0 regions: c_s = 0, can give NaN)
+#   flash  = original FLASH 4.8 cut (leaves negative pressures), for comparison
+SES_NEG_MODES = ["strict", "ideal", "zero", "flash"]
+# valid ed_gridType values (laser ray grid inside the beam cross section)
+ED_GRID_TYPES = {1: ["regular1D", "statistical1D"],
+                 2: ["rectangular2D", "square2D", "delta2D", "radial2D", "statistical2D"]}
 OPACITY_KINDS = ["op_tabpa", "op_tabpe", "op_tabro", "op_constant"]
 MAX_STRING_LENGTH = 80   # FLASH string runtime parameters are cut at this length
 
@@ -48,8 +69,8 @@ class Material:
     gamma: float | None = None     # ms_<name>Gamma, only used for eos_gam
     rho: float = 2.7               # g/cm^3
     tele: float = 290.11375        # K
-    tion: float = 290.11375        # K
-    trad: float = 290.11375        # K
+    tion: float | None = None      # K, None = same as tele
+    trad: float | None = None      # K, None = same as tele
     eos_type: str = "eos_tab"
     eos_subtype: str = "ionmix4"
     eos_table: str = "al-imx-003.cn4"
@@ -60,6 +81,21 @@ class Material:
     op_filetype: str = "ionmix4"
     op_file: str = "al-imx-003.cn4"
     elements: list[Element] = field(default_factory=list)
+
+    def temp(self, q: str) -> float:
+        """Initial temperature 'tele', 'tion' or 'trad'; tion/trad default to tele."""
+        v = getattr(self, q)
+        return float(self.tele if v is None else v)
+
+    @property
+    def eos_kind(self) -> str:
+        """EOS table type, from the file extension if known, else eos_subtype."""
+        return table_type_from_file(self.eos_table) or self.eos_subtype
+
+    @property
+    def op_kind(self) -> str:
+        """Opacity table type, from the file extension if known, else op_filetype."""
+        return table_type_from_file(self.op_file) or self.op_filetype
 
     @property
     def cap(self) -> str:
@@ -211,18 +247,25 @@ class BeamGeometry:
     distance: float
 
 
-def resolve_beam(b: Beam, mesh: Mesh) -> BeamGeometry:
+def resolve_beam(b: Beam, mesh: Mesh, ray3d: bool = True) -> BeamGeometry:
+    """ray3d: 3D-in-2D ray tracing (ed_laser3Din2D). Without it (and in 1D) the rays live in
+    the grid plane and FLASH coordinates are the grid coordinates (r-z: X = r, Y = z)."""
     cyl = mesh.geometry == "cylindrical" and mesh.ndim == 2
     dom = mesh.domain()
+    three = ray3d and mesh.ndim == 2
 
     def to3(x, y):
         if mesh.ndim == 1:
             return [x, 0.0, 0.0]
+        if not three:
+            return [x, y, 0.0]
         return [x, 0.0, y] if cyl else [x, y, 0.0]
 
     def to2(v):
         if mesh.ndim == 1:
             return (v[0], 0.0)
+        if not three:
+            return (v[0], v[1])
         return (v[0], v[2]) if cyl else (v[0], v[1])
 
     if b.placement == "manual":
@@ -263,6 +306,9 @@ class Laser:
     laser3Din2D: bool = True
     wedge_angle: float = 0.1
     use_laser_io: bool = True
+    # FLASH rescales the ray powers so that the beam reaches its 3D target intensity
+    # (I0 = P / area) in 1D, 2D cartesian and 2D cylindrical runs alike
+    adjust_target_intensity: bool = True
     pulses: list[Pulse] = field(default_factory=lambda: [Pulse()])
     beams: list[Beam] = field(default_factory=lambda: [Beam()])
 
@@ -290,6 +336,9 @@ class Physics:
     dtmin: float = 1.0e-16
     dtmax: float = 3.0e-09
     smallx: float = 1.0e-99
+    # SESAME EOS tables (only used if a material has EOS table type "sesame")
+    ses_neg_mode: str = "strict"     # see SES_NEG_MODES
+    ses_grid_points: int = 300       # common (rho, T) grid per axis; FLASH itself uses 100
 
 
 @dataclass
@@ -297,10 +346,11 @@ class Output:
     basenm: str = "lasslab_"
     log_file: str = "lasslab.log"
     run_comment: str = "Laser Slab Example Simulation"
+    # 0 = not used (the line is left out of flash.par; FLASH's default 0 means "off")
     checkpoint_interval_time: float = 1.0
-    checkpoint_interval_step: int = 1000
+    checkpoint_interval_step: int = 0
     plot_interval_time: float = 0.01e-09
-    plot_interval_step: int = 100
+    plot_interval_step: int = 0
     plot_vars: list[str] = field(
         default_factory=lambda: ["dens", "depo", "tele", "tion", "trad", "ye", "sumy"])
     plot_materials: bool = True   # also write one plot var per material
@@ -309,6 +359,30 @@ class Output:
     # folder holding the tables ON THE CLUSTER, e.g. /tmp/lwegert. If set, flash.par
     # refers to the tables by this absolute path and Config gets no DATAFILES.
     cluster_table_dir: str = ""
+    # write DATAFILES lines into Config (setup then copies the tables from the simulation
+    # folder); switched off for cluster builds, where the tables come from the table store
+    copy_datafiles: bool = True
+
+
+@dataclass
+class Job:
+    """Slurm settings for the run (used by the cluster workflow)."""
+    ntasks: int = 48              # total MPI ranks (flash-job.sh -c)
+    ranks_per_node: int = 24      # flash-job.sh -r
+    mem_per_cpu: str = "2G"       # flash-job.sh -m
+    partition: str = "debug"      # flash-job.sh -q
+    time: str = "0-00:10:00"      # sbatch --time
+    job_name: str = ""            # empty: simulation name
+    # where flash4 reads the EOS/opacity tables: "run_dir" = copied into the run folder
+    # (flash.par names them without a path), "node_tmp" = copied to /tmp/<user> on each node
+    tables_location: str = "node_tmp"
+    # flash4 from the build library (folder name); empty = build a new one
+    build: str = ""
+
+
+def auto_material_name(k: int) -> str:
+    """0 -> mata, 1 -> matb, ... 25 -> matz, 26 -> ma00, ..."""
+    return "mat" + chr(ord("a") + k) if k < 26 else f"ma{k - 26:02d}"
 
 
 @dataclass
@@ -321,15 +395,49 @@ class Project:
     laser: Laser = field(default_factory=Laser)
     physics: Physics = field(default_factory=Physics)
     output: Output = field(default_factory=Output)
+    job: Job = field(default_factory=Job)
     # raw "name = value" lines appended to flash.par (expert overrides)
     extra_par: dict[str, Any] = field(default_factory=dict)
+    # species names set automatically: background "cham", the others mata, matb, ...
+    auto_names: bool = True
+    # FLASH site (./setup -site=...), set from the cluster settings for cluster builds
+    site: str = ""
 
     # ------------------------------------------------------------ helpers
+    def auto_name_map(self) -> dict[str, str]:
+        """{old name: automatic name} for all materials (background -> cham)."""
+        out, k = {}, 0
+        for m in self.materials:
+            if m.name == self.background:
+                out[m.name] = "cham"
+            else:
+                out[m.name] = auto_material_name(k)
+                k += 1
+        return out
+
+    def apply_auto_names(self) -> dict[str, str]:
+        """Rename materials (and the regions/background using them). Returns the map."""
+        mp = self.auto_name_map()
+        for m in self.materials:
+            m.name = mp[m.name]
+        for r in self.regions:
+            r.material = mp.get(r.material, r.material)
+        self.background = mp.get(self.background, self.background)
+        return mp
+
     def material(self, name: str) -> Material:
         for m in self.materials:
             if m.name == name:
                 return m
         raise KeyError(name)
+
+    def laser_3d(self) -> bool:
+        """True if rays are traced in 3D (2D run with ed_laser3Din2D); False in 1D and for
+        planar ray tracing in 2D, where beams only have x (and y) coordinates."""
+        return self.mesh.ndim == 2 and self.laser.laser3Din2D
+
+    def uses_sesame(self) -> bool:
+        return any(m.eos_type == "eos_tab" and m.eos_kind == "sesame" for m in self.materials)
 
     def table_path(self, fname: str) -> str:
         """Table file name as written into flash.par."""
@@ -377,11 +485,20 @@ class Project:
         for n in names:
             if n in reserved:
                 err.append(f"Material name '{n}' clashes with a FLASH variable.")
+        if self.uses_sesame():
+            if self.physics.ses_neg_mode not in SES_NEG_MODES:
+                err.append(f"SESAME negative-value mode must be one of {', '.join(SES_NEG_MODES)}.")
+            if self.physics.ses_grid_points < 10:
+                err.append("SESAME grid points must be at least 10.")
         if self.background not in names:
             err.append(f"Background material '{self.background}' is not defined.")
         for m in self.materials:
             if m.eos_type not in EOS_TYPES:
                 err.append(f"{m.name}: unknown EOS type '{m.eos_type}'.")
+            if m.eos_type == "eos_tab" and m.eos_kind not in EOS_TABLE_TYPES:
+                err.append(f"{m.name}: unknown EOS table type '{m.eos_kind}'.")
+            if m.use_opacity and m.op_kind == "sesame":
+                err.append(f"{m.name}: SESAME files have no opacities; pick another opacity file.")
             if m.eos_type == "eos_gam" and m.gamma is None:
                 err.append(f"{m.name}: eos_gam needs a gamma value.")
             if m.rho <= 0:
@@ -428,15 +545,29 @@ class Project:
                 elif len({round(b.area(), 30) for b in beams}) > 1:
                     err.append(f"Pulse {i}: intensity mode, but the beams using it have "
                                "different spot sizes. Use one pulse per beam.")
-                if not cyl:
-                    err.append(f"Pulse {i}: intensity mode is only supported in 2D cylindrical "
-                               "geometry (3D-in-2D ray trace), give the power instead.")
+                if not cyl and not self.laser.adjust_target_intensity:
+                    err.append(f"Pulse {i}: intensity mode outside 2D cylindrical geometry "
+                               "needs ed_adjustBeamsTargetIntensity (Laser tab).")
         for i, b in enumerate(self.laser.beams, 1):
             if not 1 <= b.pulse <= npulse:
                 err.append(f"Beam {i}: pulse {b.pulse} does not exist.")
+            gdim = 2 if self.laser_3d() else 1
+            mode = "3D-in-2D ray tracing" if gdim == 2 else (
+                "1D" if me.ndim == 1 else "2D without 3D-in-2D ray tracing")
+            if b.grid_type not in ED_GRID_TYPES[1] + ED_GRID_TYPES[2]:
+                err.append(f"Beam {i}: unknown grid type '{b.grid_type}' (valid: "
+                           + ", ".join(ED_GRID_TYPES[1] + ED_GRID_TYPES[2]) + ").")
+            elif b.grid_type not in ED_GRID_TYPES[gdim]:
+                err.append(f"Beam {i}: grid type '{b.grid_type}' does not fit {mode} (use "
+                           + " or ".join(ED_GRID_TYPES[gdim]) + ").")
+            if gdim == 2 and b.cross_section == "gaussian1D":
+                err.append(f"Beam {i}: 3D-in-2D ray tracing needs cross section gaussian2D "
+                           "or uniform.")
+            if gdim == 1 and b.cross_section == "gaussian2D":
+                err.append(f"Beam {i}: {mode} needs cross section gaussian1D or uniform.")
             if b.spot_by_fwhm and b.fwhm <= 0:
                 err.append(f"Beam {i}: FWHM must be > 0.")
-            g = resolve_beam(b, me)
+            g = resolve_beam(b, me, self.laser_3d())
             if lz.inside_domain(g.lens2d, me.domain(), cyl):
                 err.append(f"Beam {i}: the lens lies inside the simulation domain, "
                            "it must be outside.")
@@ -454,7 +585,10 @@ class Project:
         for b in (d.get("laser") or {}).get("beams") or []:
             if "placement" not in b and ("lens" in b or "target" in b):
                 b["placement"] = "manual"
-        return _from_plain(cls, d)
+        p = _from_plain(cls, d)
+        if p.auto_names:
+            p.apply_auto_names()
+        return p
 
     def save(self, path: str) -> None:
         with open(path, "w", encoding="utf-8") as f:
