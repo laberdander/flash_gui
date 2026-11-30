@@ -41,7 +41,18 @@ Command line (no GUI):
 - **EOS/opacity files** are picked from a list: the files in the local table
   folder (Output tab) and, after "List cluster tables", the table store on the
   cluster (Cluster tab). Choosing an EOS table also sets the opacity file if it
-  was the same file before. You can still type any name.
+  was the same file before (not for SESAME, which has no opacities). You can
+  still type any name. The table type is detected from the extension:
+  `.cn4`/`.imx` → `ionmix4`, `.cn6`/`.ionmix6` → `ionmix6`, `.prp` → `propaceos`,
+  `.ses` → `sesame`, `.tops` → `tops`. Only other extensions need the type set
+  by hand ("Show advanced columns", which also shows Ti, Trad, Zmin and the
+  opacity kinds).
+- **Numbers** are shown with two decimals (scientific for very small/large
+  values); the full value is kept and shown when you hover the cell.
+- **Temperatures:** only Te is shown. Ti and Trad are advanced columns; an
+  empty cell means "same as Te".
+- **SESAME settings** (negative P/E mode, grid points) appear below the table
+  as soon as a material uses a `.ses` file, see "SESAME EOS tables".
 - **Library:** built-in entries plus your own. "Save selected to library"
   stores a material in `~/.flashgen/materials.yaml` (marked ★ in the list).
 - **Tables on the cluster:** in the Output tab, set "Table folder on the
@@ -60,6 +71,28 @@ Where a material ends up:
 | Simulation_initBlock | background + regions in order, the last one wins |
 | flash.par | `ms_<name>...`, `eos_<name>...`, `op_<name>...`, start values, `plot_var` |
 
+### SESAME EOS tables
+
+Choose EOS table type `sesame` for a material (e.g. `aluminum_3717.ses`). flashgen then
+puts a patched `eos_tabReadSesameTables.F90` into the simulation folder; FLASH's setup
+uses it instead of its own reader. The SESAME box in the Materials tab picks what
+happens to negative pressures/energies (cold, stretched matter) in the table:
+
+| mode | what it does | Al 3717 |
+|---|---|---|
+| `strict` | removes every temperature row up to the highest T with a negative P or E at any density | table starts at 5802 K; colder matter is clamped to that row |
+| `ideal` | keeps every T > 0 row, raises the ion pressure to at least the ideal-gas value rho·R·T/A, shifts E by a constant to make it ≥ 0 | keeps room temperature; no zero or negative pressure anywhere |
+| `zero` | like `ideal`, but negative P becomes 0 | P = 0 over most of the expanding region below ~1 eV, so the sound speed vanishes there; this crashed a 2D run (NaN, Newton-Raphson failure) |
+| `flash` | original FLASH 4.8 cut (for comparison) | cut at 580 K, 388 negative pressures remain |
+
+The mode (`sim_sesNegMode`) and the common grid size (`sim_sesGridPoints`, FLASH uses
+100, default here 300) are runtime parameters, so one flash4 build runs all modes:
+change them in flash.par to compare. The reader also detects the number format of
+the file (E15.8 or E22.15) on its own.
+For every table it writes a line like
+`[SESAME] material 3717 table 303 mode strict: T_min = 5.8024E+03 K = 5.0001E-01 eV (19 of 50 T rows removed)`
+to the FLASH log file (`<basenm>.log`) and to stdout, so the cut temperature of a run is kept.
+
 ## Laser
 
 - **Placement:** give the target point (grid coordinates) and an angle. 0° =
@@ -68,7 +101,14 @@ Where a material ends up:
   180° = along −x. With an empty lens distance the lens is put just outside the
   domain (the whole lens disc, plus 2 % of the domain size); a lens inside the
   domain is reported as an error. "Manual" placement takes FLASH's lens/target
-  coordinates directly (in r-z: X = r, Z = z).
+  coordinates directly (in r-z with 3D-in-2D: X = r, Z = z).
+- **3D-in-2D ray tracing** (`ed_laser3Din2D`, 2D only): switched off, the rays
+  stay in the grid plane and each beam only gets X and Y (in r-z: X = r,
+  Y = z); in 1D only X. flash.par then leaves out the Z coordinates, the minor
+  semi-axes, torsion and radial tics, and the beam needs a 1D grid type
+  (`regular1D`, `statistical1D`) and cross section `gaussian1D` or `uniform`.
+  Toggling the checkbox converts the beams' grid type, cross section and manual
+  r-z coordinates.
 - **Spot size:** either the Gaussian (1/e) radius or the FWHM, with
   R = FWHM / (2 · ln2^(1/(2γ))), γ = super-Gaussian exponent.
 - **Power or peak intensity:** each pulse is given either as power [W] (what

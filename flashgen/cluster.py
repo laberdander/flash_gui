@@ -34,7 +34,7 @@ from typing import Callable
 
 import yaml
 
-from .generator import (generate, make_config, make_customize_prolong, make_data, make_init,
+from .generator import (extra_sources, generate, make_config, make_customize_prolong, make_data, make_init,
                         make_initblock, make_makefile, setup_command, table_files)
 from .model import Project, _from_plain, _to_plain
 
@@ -273,6 +273,7 @@ def build_parts(p: Project) -> dict[str, str]:
              "Simulation_initBlock.F90": make_initblock(p),
              "Simulation_customizeProlong.F90": make_customize_prolong(p),
              "Makefile": make_makefile(p)}
+    parts.update(extra_sources(p))
     # the simulation name is not compiled into anything that matters
     return {k: sim.sub("<SIM>", v) for k, v in parts.items()}
 

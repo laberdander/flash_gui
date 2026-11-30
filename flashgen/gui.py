@@ -22,8 +22,9 @@ from .elements import ELEMENTS, SYMBOLS, parse_formula
 from .generator import (generate, make_config, make_customize_prolong, make_data, make_init,
                         make_initblock, make_makefile, make_par, setup_command)
 from .laser import fwhm_from_radius, radius_from_fwhm
-from .model import (EOS_TYPES, GEOMETRIES, SHAPES, TABLE_TYPES, Beam, Element, Material,
-                    Project, Pulse, Region, auto_material_name, resolve_beam)
+from .model import (ED_GRID_TYPES, EOS_TABLE_TYPES, EOS_TYPES, GEOMETRIES, SHAPES, TABLE_TYPE_BY_EXT,
+                    TABLE_TYPES, Beam, Element, Material, Project, Pulse, Region,
+                    auto_material_name, resolve_beam, table_type_from_file)
 
 W = QtWidgets
 
@@ -146,7 +147,7 @@ class Preview(W.QWidget):
             qp.setClipRect(view)
             for b in p.laser.beams:
                 try:
-                    g = resolve_beam(b, me)
+                    g = resolve_beam(b, me, p.laser_3d())
                 except Exception:  # noqa: BLE001
                     continue
                 (lx, ly), (tx_, ty_) = g.lens2d, g.target2d
@@ -424,20 +425,50 @@ class ElementsDialog(W.QDialog):
 
 
 # ----------------------------------------------------------------- material tab
-MAT_COLS = [("name", "Species (≤4)"), ("label", "Label"), ("elements", "Composition"),
+# short headers keep the table narrow; the long text is the header tooltip
+MAT_COLS = [("name", "Species"), ("label", "Label"), ("elements", "Comp."),
             ("A", "A"), ("Z", "Z"),
-            ("Zmin", "Zmin"), ("gamma", "γ (eos_gam)"), ("rho", "ρ [g/cm³]"),
+            ("Zmin", "Zmin"), ("gamma", "γ"), ("rho", "ρ [g/cc]"),
             ("tele", "Te [K]"), ("tion", "Ti [K]"), ("trad", "Trad [K]"),
-            ("eos_type", "EOS"), ("eos_subtype", "EOS table type"), ("eos_table", "EOS table file"),
-            ("use_opacity", "Opacity"), ("op_filetype", "Opacity type"), ("op_file", "Opacity file"),
+            ("eos_type", "EOS"), ("eos_subtype", "EOS type"), ("eos_table", "EOS file"),
+            ("use_opacity", "Opac."), ("op_filetype", "Opac. type"), ("op_file", "Opac. file"),
             ("op_absorb", "Absorb"), ("op_emiss", "Emiss"), ("op_trans", "Trans")]
+MAT_TIPS = {"name": "FLASH species name (max. 4 characters, lowercase)",
+            "elements": "Composition: build the material from several elements",
+            "Zmin": "Minimum ionisation ms_<name>ZMin", "gamma": "Adiabatic index (only for eos_gam)",
+            "rho": "Initial density [g/cm³]", "tele": "Initial electron temperature [K]",
+            "tion": "Initial ion temperature [K], empty = Te",
+            "trad": "Initial radiation temperature [K], empty = Te",
+            "eos_type": "EOS: tabulated (eos_tab) or gamma law (eos_gam)",
+            "eos_subtype": "EOS table type (detected from the file extension)",
+            "eos_table": "EOS table file", "use_opacity": "Use tabulated opacities",
+            "op_filetype": "Opacity table type (detected from the file extension)",
+            "op_file": "Opacity table file"}
 FLOAT_FIELDS = {"A", "Z", "Zmin", "gamma", "rho", "tele", "tion", "trad"}
-COMBO_FIELDS = {"eos_type": EOS_TYPES, "eos_subtype": TABLE_TYPES, "op_filetype": TABLE_TYPES,
+COMBO_FIELDS = {"eos_type": EOS_TYPES, "eos_subtype": EOS_TABLE_TYPES, "op_filetype": TABLE_TYPES,
                 "op_absorb": ["op_tabpa", "op_constant"], "op_emiss": ["op_tabpe", "op_constant"],
                 "op_trans": ["op_tabro", "op_constant"]}
 COL = {f: i for i, (f, _) in enumerate(MAT_COLS)}
 TABLE_FIELDS = ("eos_table", "op_file")      # combo boxes listing the table folder(s)
-TABLE_EXT = (".cn4", ".prp", ".imx", ".ionmix", ".ionmix4", ".ionmix6", ".dat")
+TABLE_EXT = tuple(sorted(set(TABLE_TYPE_BY_EXT) | {".ionmix", ".dat"}))   # includes .ses, .tops
+# columns shown only with "Show advanced columns" (types are detected from the file name)
+# (empty Ti/Trad = same as Te)
+ADVANCED_FIELDS = ("tion", "trad", "gamma", "Zmin", "eos_subtype", "op_filetype", "op_absorb", "op_emiss",
+                   "op_trans")
+SEPARATE_T_FIELDS = ("tion", "trad")
+STRETCH_FIELDS = ("label", "eos_table", "op_file")       # share the free width
+OPTIONAL_FLOATS = ("Zmin", "gamma", "tion", "trad")     # empty cell = None
+NUM_ROLE = Qt.ItemDataRole.UserRole                      # full-precision value of a number cell
+
+
+def f2(x) -> str:
+    """Numbers in the material table: 2 digits after the point (scientific if tiny/huge)."""
+    if x is None:
+        return ""
+    x = float(x)
+    if x == 0:
+        return "0"
+    return f"{x:.2f}" if 0.01 <= abs(x) < 1e6 else f"{x:.2e}"
 
 
 class ElementsButton(W.QPushButton):
@@ -448,7 +479,8 @@ class ElementsButton(W.QPushButton):
 
     def refresh(self):
         m = Material(elements=self.elements)
-        self.setText((m.formula() + " …") if self.elements else "single element …")
+        self.setText((m.formula() + " …") if self.elements else "single …")
+        self.setToolTip("Build the material from several elements")
 
 
 class MaterialTab(W.QWidget):
@@ -484,9 +516,27 @@ class MaterialTab(W.QWidget):
                                 "own names)")
         self.auto.setChecked(True)
         v.addWidget(self.auto)
+        opts = W.QHBoxLayout()
+        self.adv = W.QCheckBox("Show advanced columns (Ti, Trad, table types, Zmin, opacity kinds)")
+        self.adv.setToolTip("EOS and opacity table types are detected from the file extension: "
+                            + ", ".join(f"{e} → {t}" for e, t in TABLE_TYPE_BY_EXT.items())
+                            + ". Only files with other extensions need a type set by hand.")
+        opts.addWidget(self.adv)
+        opts.addStretch()
+        v.addLayout(opts)
         self.table = W.QTableWidget(0, len(MAT_COLS))
         self.table.setHorizontalHeaderLabels([c[1] for c in MAT_COLS])
-        self.table.horizontalHeader().setSectionResizeMode(W.QHeaderView.ResizeMode.ResizeToContents)
+        for f, tip in MAT_TIPS.items():
+            self.table.horizontalHeaderItem(COL[f]).setToolTip(tip)
+        # every column only as wide as its content (incl. the combo boxes in it); label and
+        # file names share the remaining width, so the table never needs horizontal scrolling
+        # (long names are cut, the full name is in the tooltip)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(W.QHeaderView.ResizeMode.ResizeToContents)
+        hh.setMinimumSectionSize(30)
+        for f in STRETCH_FIELDS:
+            hh.setSectionResizeMode(COL[f], W.QHeaderView.ResizeMode.Stretch)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         v.addWidget(self.table)
         bg = W.QHBoxLayout()
         bg.addWidget(W.QLabel("Background material (fills everything outside the regions):"))
@@ -494,12 +544,38 @@ class MaterialTab(W.QWidget):
         bg.addWidget(self.bg)
         bg.addStretch()
         v.addLayout(bg)
+        # SESAME EOS (patched reader; runtime parameters, so one flash4 runs every mode)
+        self.ses_box = W.QGroupBox("SESAME EOS tables (.ses)")
+        sf = W.QFormLayout(self.ses_box)
+        self.ses_mode = W.QComboBox()
+        for m, txt in (("strict", "strict: cut temperatures until no negative P/E is left"),
+                       ("ideal", "ideal: keep all temperatures, ion P >= ideal gas"),
+                       ("zero", "zero: keep all temperatures, set negative P to 0"),
+                       ("flash", "flash: original FLASH 4.8 cut (keeps negative pressures)")):
+            self.ses_mode.addItem(txt, m)
+        self.ses_mode.setToolTip(
+            "Written to flash.par as sim_sesNegMode, so the modes can be compared with the\n"
+            "same flash4 build. strict: Al 3717 starts at 5802 K, colder matter is clamped\n"
+            "to that temperature. ideal: keeps room temperature; the ion pressure is raised\n"
+            "to at least the ideal-gas value rho*R*T/A, so the sound speed never vanishes.\n"
+            "zero: like ideal but P<0 becomes P=0; large P=0 regions can crash the hydro.")
+        self.ses_grid = W.QSpinBox()
+        self.ses_grid.setRange(10, 2000)
+        self.ses_grid.setToolTip("Points per axis of the common SESAME (rho, T) grid "
+                                 "(sim_sesGridPoints). FLASH's own reader uses 100.")
+        sf.addRow("Negative pressure/energy", self.ses_mode)
+        sf.addRow("Grid points per axis", self.ses_grid)
+        self.ses_box.setVisible(False)
+        v.addWidget(self.ses_box)
+        self.ses_mode.currentIndexChanged.connect(lambda *_: self._emit())
+        self.ses_grid.valueChanged.connect(lambda *_: self._emit())
         hint = W.QLabel(
             "The species name is used by FLASH (max. 4 characters, lowercase). EOS and opacity "
             "files can be picked from the local table folder (Output tab) and the table store "
             "on the cluster (“List cluster tables”). "
             "Use “Composition” to build a material from several elements; A and Z are then "
-            "computed and greyed out. Library entries marked ★ are your own, stored in "
+            "computed and greyed out. Numbers are shown with two decimals; the full value is "
+            "kept (hover a cell to see it). Library entries marked ★ are your own, stored in "
             f"{library.USER_FILE}.")
         hint.setWordWrap(True)
         v.addWidget(hint)
@@ -508,11 +584,13 @@ class MaterialTab(W.QWidget):
         b_save.clicked.connect(self._save_to_lib)
         b_dlib.clicked.connect(self._delete_from_lib)
         b_del.clicked.connect(self.remove)
-        self.table.itemChanged.connect(lambda *_: self._emit())
+        self.table.itemChanged.connect(self._item_changed)
+        self.adv.toggled.connect(lambda *_: self._update_columns())
         self.bg.currentIndexChanged.connect(lambda *_: self._bg_changed())
         self.auto.toggled.connect(lambda *_: self._emit())
         self.b_ctab.clicked.connect(self._list_cluster_tables)
         self._loading = False
+        self._update_columns()
         self._reload_lib()
 
     # automatic names --------------------------------------------------
@@ -618,16 +696,99 @@ class MaterialTab(W.QWidget):
         self.worker.start()
 
     def _table_changed(self, cb: W.QComboBox, field: str):
-        """Picking an EOS table also sets the opacity file if it was the same file."""
+        """Picking an EOS table also sets the opacity file if it was the same file (not for
+        SESAME, which has no opacities). The table types follow the file extension."""
         prev = cb.property("prev") or ""
         cur = cb.currentText()
         cb.setProperty("prev", cur)
-        if field == "eos_table" and not self._loading:
-            row = next((r for r in range(self.table.rowCount())
-                        if self.table.cellWidget(r, COL["eos_table"]) is cb), -1)
-            op = self.table.cellWidget(row, COL["op_file"]) if row >= 0 else None
-            if isinstance(op, W.QComboBox) and op.currentText() in ("", prev):
-                op.setCurrentText(cur)
+        row = next((r for r in range(self.table.rowCount())
+                    if self.table.cellWidget(r, COL[field]) is cb), -1)
+        if not self._loading and row >= 0:
+            if field == "eos_table":
+                op = self.table.cellWidget(row, COL["op_file"])
+                if (isinstance(op, W.QComboBox) and op.currentText() in ("", prev)
+                        and table_type_from_file(cur) != "sesame"):
+                    op.setCurrentText(cur)
+            self._detect_types(row)
+        self._emit()
+
+    def _detect_types(self, row: int):
+        """Set the (hidden) table-type combo boxes from the file extensions."""
+        for ffield, tfield in (("eos_table", "eos_subtype"), ("op_file", "op_filetype")):
+            fcb = self.table.cellWidget(row, COL[ffield])
+            tcb = self.table.cellWidget(row, COL[tfield])
+            if not (isinstance(fcb, W.QComboBox) and isinstance(tcb, W.QComboBox)):
+                continue
+            t = table_type_from_file(fcb.currentText())
+            fcb.setToolTip(fcb.currentText() + "\n" + (
+                f"Table type: {t} (from the file extension)" if t else
+                "Unknown extension: set the table type under “Show advanced columns”"))
+            if t and tcb.currentText() != t:
+                tcb.blockSignals(True)
+                tcb.setCurrentText(t)
+                tcb.blockSignals(False)
+
+    def _update_columns(self):
+        for f in ADVANCED_FIELDS:
+            self.table.setColumnHidden(COL[f], not self.adv.isChecked())
+
+    def _uses_sesame(self) -> bool:
+        for r in range(self.table.rowCount()):
+            et = self.table.cellWidget(r, COL["eos_type"])
+            st = self.table.cellWidget(r, COL["eos_subtype"])
+            fl = self.table.cellWidget(r, COL["eos_table"])
+            if isinstance(et, W.QComboBox) and et.currentText() == "eos_tab":
+                kind = table_type_from_file(fl.currentText()) if isinstance(fl, W.QComboBox) else None
+                if (kind or (st.currentText() if isinstance(st, W.QComboBox) else "")) == "sesame":
+                    return True
+        return False
+
+    def _fit_combo(self, cb: W.QComboBox):
+        """Combo box as wide as its current text (not its longest list entry)."""
+        cb.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        cb.setMinimumContentsLength(max(4, len(cb.currentText())))
+        cb.updateGeometry()
+        self.table.resizeColumnsToContents()
+
+    # number cells -----------------------------------------------------
+    def _num_item(self, val) -> W.QTableWidgetItem:
+        it = W.QTableWidgetItem(f2(val))
+        it.setData(NUM_ROLE, None if val is None else float(val))
+        it.setToolTip(ffmt(val))
+        return it
+
+    def _set_num(self, it: W.QTableWidgetItem, val):
+        was = self._loading
+        self._loading = True
+        it.setData(NUM_ROLE, None if val is None else float(val))
+        it.setText(f2(val))
+        it.setToolTip(ffmt(val))
+        self._loading = was
+
+    def _num_value(self, it: W.QTableWidgetItem | None):
+        """Full-precision value of a number cell (the text only shows 2 decimals)."""
+        if it is None:
+            return None
+        t = it.text().strip()
+        stored = it.data(NUM_ROLE)
+        if stored is not None and t == f2(stored):
+            return float(stored)
+        if not t:
+            return None
+        try:
+            return float(t.replace(",", "."))
+        except ValueError:
+            return stored
+
+    def _item_changed(self, it: W.QTableWidgetItem):
+        if self._loading:
+            return
+        if MAT_COLS[it.column()][0] in FLOAT_FIELDS:
+            self._set_num(it, self._num_value(it))
+        elif it.toolTip() != it.text():
+            self._loading = True
+            it.setToolTip(it.text())
+            self._loading = False
         self._emit()
 
     # library ----------------------------------------------------------
@@ -682,6 +843,7 @@ class MaterialTab(W.QWidget):
     # table ------------------------------------------------------------
     def _emit(self):
         if not self._loading:
+            self.ses_box.setVisible(self._uses_sesame())
             self._refresh_bg()
             self._apply_auto()
             self._sync_AZ()
@@ -724,7 +886,9 @@ class MaterialTab(W.QWidget):
                 cb.addItems(self.table_choices())
                 cb.setCurrentText(str(val))
                 cb.setProperty("prev", str(val))
-                cb.setMinimumContentsLength(16)
+                cb.setSizeAdjustPolicy(
+                    W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+                cb.setMinimumContentsLength(6)
                 cb.currentTextChanged.connect(lambda *_, cb=cb, f=f: self._table_changed(cb, f))
                 self.table.setCellWidget(r, c, cb)
             elif f in COMBO_FIELDS:
@@ -732,11 +896,19 @@ class MaterialTab(W.QWidget):
                 cb.setEditable(f not in ("eos_type",))
                 cb.addItems(COMBO_FIELDS[f])
                 cb.setCurrentText(str(val))
+                self._fit_combo(cb)
+                cb.currentTextChanged.connect(lambda *_, cb=cb: self._fit_combo(cb))
                 cb.currentTextChanged.connect(lambda *_: self._emit())
                 self.table.setCellWidget(r, c, cb)
+            elif f in FLOAT_FIELDS:
+                if f in SEPARATE_T_FIELDS and val == m.tele:
+                    val = None          # empty cell = same as Te
+                self.table.setItem(r, c, self._num_item(val))
             else:
-                self.table.setItem(r, c, W.QTableWidgetItem(
-                    ffmt(val) if f in FLOAT_FIELDS else str(val)))
+                it = W.QTableWidgetItem(str(val))
+                it.setToolTip(str(val))
+                self.table.setItem(r, c, it)
+        self._detect_types(r)
         self._loading = False
         self._emit()
 
@@ -762,7 +934,8 @@ class MaterialTab(W.QWidget):
                 if btn.elements:
                     m = Material(elements=btn.elements)
                     m.update_from_elements()
-                    it.setText(ffmt(round(getattr(m, f), 10)))
+                    if self._num_value(it) != getattr(m, f):
+                        self._set_num(it, getattr(m, f))
                     it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
                     it.setBackground(QtGui.QBrush(QtGui.QColor(128, 128, 128, 70)))
                 else:
@@ -790,6 +963,10 @@ class MaterialTab(W.QWidget):
     def load(self, p: Project):
         self._loading = True
         self.auto.setChecked(p.auto_names)
+        i = self.ses_mode.findData(p.physics.ses_neg_mode)
+        self.ses_mode.setCurrentIndex(max(i, 0))
+        self.ses_grid.setValue(int(p.physics.ses_grid_points))
+        self._update_columns()
         self._loading = False
         self.table.setRowCount(0)
         for m in p.materials:
@@ -810,17 +987,16 @@ class MaterialTab(W.QWidget):
                 setattr(m, f, w.isChecked())
             elif isinstance(w, W.QComboBox):
                 setattr(m, f, w.currentText())
+            elif f in FLOAT_FIELDS:
+                val = self._num_value(self.table.item(r, c))
+                if val is None and f not in OPTIONAL_FLOATS:
+                    val = 0.0
+                setattr(m, f, val)
             else:
                 t = (self.table.item(r, c).text() if self.table.item(r, c) else "").strip()
-                if f in FLOAT_FIELDS:
-                    try:
-                        setattr(m, f, float(t.replace(",", ".")) if t else None)
-                    except ValueError:
-                        setattr(m, f, None)
-                    if f not in ("Zmin", "gamma") and getattr(m, f) is None:
-                        setattr(m, f, 0.0)
-                else:
-                    setattr(m, f, t)
+                setattr(m, f, t)
+        m.eos_subtype = table_type_from_file(m.eos_table) or m.eos_subtype
+        m.op_filetype = table_type_from_file(m.op_file) or m.op_filetype
         m.update_from_elements()
         return m
 
@@ -828,6 +1004,8 @@ class MaterialTab(W.QWidget):
         p.materials = [self._material(r) for r in range(self.table.rowCount())]
         p.background = self.bg.currentText()
         p.auto_names = self.auto.isChecked()
+        p.physics.ses_neg_mode = self.ses_mode.currentData()
+        p.physics.ses_grid_points = self.ses_grid.value()
 
 
 # ----------------------------------------------------------------- region tab
@@ -1021,8 +1199,10 @@ class LaserTab(W.QWidget):
         self._busy = False
         v = W.QVBoxLayout(self)
         top = W.QFormLayout()
+        self.top = top
         self.enabled = W.QCheckBox("Laser (energy deposition) on")
-        self.l3d = W.QCheckBox("3D-in-2D ray tracing")
+        self.l3d = W.QCheckBox("3D-in-2D ray tracing (off: rays in the grid plane, beams only "
+                               "need x and y)")
         self.wedge = FloatEdit()
         self.maxrays = W.QSpinBox()
         self.maxrays.setRange(1, 10_000_000)
@@ -1106,8 +1286,7 @@ class LaserTab(W.QWidget):
         self.f_nrays = W.QSpinBox()
         self.f_nrays.setRange(1, 10_000_000)
         self.f_grid = W.QComboBox()
-        self.f_grid.setEditable(True)
-        self.f_grid.addItems(["radial2D", "regular1D", "regular2D", "square2D", "delta2D"])
+        self.f_grid.addItems(ED_GRID_TYPES[1] + ED_GRID_TYPES[2])
         self.f_tics = W.QSpinBox()
         self.f_tics.setRange(1, 100000)
 
@@ -1133,7 +1312,8 @@ class LaserTab(W.QWidget):
             "Angle: 0° = beam travels along +y (in r-z: along the axis, upwards), 90° = along −x, "
             "180° = along −y; positive angles put the lens on the +x side. In 1D: 0° = along +x, "
             "180° = along −x. With an empty lens distance the lens is placed just outside the "
-            "domain. Manual coordinates are FLASH ray-trace coordinates (in r-z: X = r, Z = z).")
+            "domain. Manual coordinates are FLASH ray-trace coordinates: with 3D-in-2D in r-z "
+            "X = r, Z = z; without 3D-in-2D (and in 1D) only X (= r) and Y (= z) are used.")
         note.setWordWrap(True)
         bl.addWidget(note)
         split.addWidget(bbox, 1)
@@ -1159,7 +1339,7 @@ class LaserTab(W.QWidget):
         for w in (self.f_pulse, self.f_nrays, self.f_tics):
             w.valueChanged.connect(lambda *_: self._store_beam())
         self.enabled.stateChanged.connect(lambda *_: self.changed.emit())
-        self.l3d.stateChanged.connect(lambda *_: self.changed.emit())
+        self.l3d.toggled.connect(self._l3d_toggled)
         self.adjust.stateChanged.connect(lambda *_: self.changed.emit())
         self.wedge.editingFinished.connect(self.changed)
         self.maxrays.valueChanged.connect(lambda *_: self.changed.emit())
@@ -1183,6 +1363,7 @@ class LaserTab(W.QWidget):
         p.mesh = self.mesh_getter()
         p.laser.pulses = self.pulses
         p.laser.beams = self.beams
+        p.laser.laser3Din2D = self.l3d.isChecked()
         return p
 
     def update_info(self):
@@ -1191,7 +1372,7 @@ class LaserTab(W.QWidget):
         if 0 <= self._ib < len(self.beams):
             b = self.beams[self._ib]
             try:
-                g = resolve_beam(b, p.mesh)
+                g = resolve_beam(b, p.mesh, p.laser_3d())
                 lx, ly = g.lens2d
                 self.f_lensinfo.setText(
                     f"→ lens at ({lx:.4g}, {ly:.4g}) cm in the grid plane, "
@@ -1297,8 +1478,10 @@ class LaserTab(W.QWidget):
         self.f_ty.setValue(b.target_y)
         self.f_angle.setValue(b.angle)
         self.f_dist.setValue(b.lens_distance)
-        self.f_lens.setText(", ".join(ffmt(x) for x in b.lens))
-        self.f_target.setText(", ".join(ffmt(x) for x in b.target))
+        nd = self.mesh_getter().ndim
+        n = 1 if nd == 1 else (3 if self.l3d.isChecked() else 2)   # coordinates FLASH uses
+        self.f_lens.setText(", ".join(ffmt(x) for x in b.lens[:n]))
+        self.f_target.setText(", ".join(ffmt(x) for x in b.target[:n]))
         self.f_lsemi.setValue(b.lens_semi_axis_major)
         self.f_tsemi_a.setValue(b.target_semi_axis_major)
         self.f_tsemi_b.setValue(b.target_semi_axis_minor)
@@ -1309,6 +1492,8 @@ class LaserTab(W.QWidget):
         self.f_ra.setValue(b.gaussian_radius_major)
         self.f_rb.setValue(b.gaussian_radius_minor)
         self.f_nrays.setValue(b.number_of_rays)
+        if self.f_grid.findText(b.grid_type) < 0:      # old/unknown value: keep it visible,
+            self.f_grid.addItem(b.grid_type)           # validation reports it
         self.f_grid.setCurrentText(b.grid_type)
         self.f_tics.setValue(b.grid_n_radial_tics)
         self._busy = False
@@ -1327,6 +1512,48 @@ class LaserTab(W.QWidget):
         self._set_row_visible(self.f_rb, not fwhm)
         nd = self.mesh_getter().ndim
         self._set_row_visible(self.f_ty, angle and nd == 2)
+        ray3d = nd == 2 and self.l3d.isChecked()
+        # without 3D-in-2D (and in 1D) the beam is a line: no minor axes, no radial tics
+        self._set_row_visible(self.f_tsemi_b, ray3d)
+        self._set_row_visible(self.f_rb, ray3d and not fwhm)
+        self._set_row_visible(self.f_lsemi, nd == 2)
+        self._set_row_visible(self.f_tics, self.f_grid.currentText() == "radial2D")
+        axes = "X, Y, Z" if ray3d else ("X" if nd == 1 else "X, Y")
+        for w, what in ((self.f_lens, "Lens"), (self.f_target, "Target")):
+            lab = self.bform.labelForField(w)
+            if lab is not None:
+                lab.setText(f"{what} {axes} [cm]")
+        for w in (self.l3d, self.wedge):
+            w.setVisible(nd == 2)
+            lab = self.top.labelForField(w)
+            if lab is not None:
+                lab.setVisible(nd == 2)
+        self.wedge.setEnabled(ray3d)
+
+    def _l3d_toggled(self, on: bool):
+        """Switch every beam to grid/cross-section types that fit the ray-tracing mode."""
+        if self.signalsBlocked():
+            return
+        cyl = self.mesh_getter().geometry == "cylindrical"
+        for b in self.beams:
+            if cyl:     # manual r-z coordinates: 3D-in-2D (X=r, Z=z) <-> planar (X=r, Y=z)
+                for v in (b.lens, b.target):
+                    if on:
+                        v[:] = [v[0], 0.0, v[1]]
+                    else:
+                        v[:] = [v[0], v[2], 0.0]
+            if on:
+                if b.grid_type in ED_GRID_TYPES[1]:
+                    b.grid_type = "radial2D"
+                if b.cross_section == "gaussian1D":
+                    b.cross_section = "gaussian2D"
+            else:
+                if b.grid_type in ED_GRID_TYPES[2]:
+                    b.grid_type = "statistical1D"
+                if b.cross_section == "gaussian2D":
+                    b.cross_section = "gaussian1D"
+        self._show_beam()
+        self.changed.emit()
 
     def _store_beam(self):
         if self._busy or not 0 <= self._ib < len(self.beams):

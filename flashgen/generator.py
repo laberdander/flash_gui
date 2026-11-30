@@ -118,13 +118,20 @@ def make_config(p: Project) -> str:
         a(f"PARAMETER sim_rho{c}  REAL {fnum(mat.rho)}")
         for q, txt in (("tele", "electron"), ("tion", "ion"), ("trad", "radiation")):
             a(f"D sim_{q}{c} Initial {mat.name} {txt} temperature")
-            a(f"PARAMETER sim_{q}{c} REAL {fnum(getattr(mat, q))}")
+            a(f"PARAMETER sim_{q}{c} REAL {fnum(mat.temp(q))}")
         a("")
     for i, r in enumerate(p.regions, 1):
         a(f"# Region {i}: {r.shape} of '{r.material}'" + (f" ({r.comment})" if r.comment else ""))
         for q in r.params(p.mesh.ndim):
             a(f"D sim_reg{i}_{q} {q} of region {i}")
             a(f"PARAMETER sim_reg{i}_{q} REAL {fnum(getattr(r, q))}")
+        a("")
+    if p.uses_sesame():
+        a("# SESAME EOS: patched reader eos_tabReadSesameTables.F90 in this folder")
+        a("D sim_sesNegMode negative SESAME P/E: strict (cut T rows), ideal (ion P >= ideal gas), zero (P<0 -> 0), flash (original)")
+        a(f'PARAMETER sim_sesNegMode STRING "{p.physics.ses_neg_mode}"')
+        a("D sim_sesGridPoints points per axis of the common SESAME (rho, T) grid")
+        a(f"PARAMETER sim_sesGridPoints INTEGER {int(p.physics.ses_grid_points)}")
         a("")
     a("D lase_variable saves (density of) the irradiated energy from EnergyDeposition unit, "
       "cf. RP ed_irradVarName")
@@ -508,7 +515,7 @@ def make_par(p: Project) -> str:
             kv(f"op_{m.name}Absorb", m.op_absorb)
             kv(f"op_{m.name}Emiss", m.op_emiss)
             kv(f"op_{m.name}Trans", m.op_trans)
-            kv(f"op_{m.name}FileType", m.op_filetype)
+            kv(f"op_{m.name}FileType", m.op_kind)
             kv(f"op_{m.name}FileName", p.table_path(m.op_file))
 
     L += _banner("LASER PARAMETERS")
@@ -545,7 +552,7 @@ def make_par(p: Project) -> str:
         kv("ed_numberOfBeams", len(lz.beams))
         for ib, b in enumerate(lz.beams, 1):
             L.append(f"# Beam {ib}:")
-            g = resolve_beam(b, me)
+            g = resolve_beam(b, me, p.laser_3d())
             rx, ry = b.radii()
             if b.placement == "angle":
                 L.append(f"# target ({b.target_x:.4e}, {b.target_y:.4e}) cm, angle {b.angle:g} deg, "
@@ -555,6 +562,25 @@ def make_par(p: Project) -> str:
                          f"R = FWHM / (2 ln2^(1/(2*{b.gaussian_exponent:g}))) = {rx:.4e} cm")
             else:
                 L.append(f"# spot FWHM = {fwhm_from_radius(rx, b.gaussian_exponent):.4e} cm")
+            if not p.laser_3d():
+                # 1D, or 2D without 3D-in-2D: rays in the grid plane, only X (and Y) needed
+                axes = "X" if nd == 1 else "XY"
+                for ax, v in zip(axes, g.lens3):
+                    kv(f"ed_lens{ax}_{ib}", float(v))
+                if nd == 2:
+                    kv(f"ed_lensSemiAxisMajor_{ib}", float(b.lens_semi_axis_major))
+                for ax, v in zip(axes, g.target3):
+                    kv(f"ed_target{ax}_{ib}", float(v))
+                kv(f"ed_targetSemiAxisMajor_{ib}", float(b.target_semi_axis_major))
+                kv(f"ed_pulseNumber_{ib}", b.pulse)
+                kv(f"ed_wavelength_{ib}", float(b.wavelength))
+                kv(f"ed_crossSectionFunctionType_{ib}", b.cross_section)
+                if b.cross_section != "uniform":
+                    kv(f"ed_gaussianExponent_{ib}", float(b.gaussian_exponent))
+                    kv(f"ed_gaussianRadiusMajor_{ib}", float(rx))
+                kv(f"ed_numberOfRays_{ib}", b.number_of_rays)
+                kv(f"ed_gridType_{ib}", b.grid_type)
+                continue
             for ax, v in zip("XYZ", g.lens3):
                 kv(f"ed_lens{ax}_{ib}", float(v))
             kv(f"ed_lensSemiAxisMajor_{ib}", float(b.lens_semi_axis_major))
@@ -593,6 +619,10 @@ def make_par(p: Project) -> str:
     kv("smallt", 1.0)
     kv("smallx", float(ph.smallx))
     kv("eos_useLogTables", False)
+    if p.uses_sesame():
+        L.append("# SESAME tables (patched reader): strict | ideal | zero | flash")
+        kv("sim_sesNegMode", p.physics.ses_neg_mode)
+        kv("sim_sesGridPoints", int(p.physics.ses_grid_points))
 
     L += _banner("HYDRO PARAMETERS")
     for k, v in [("useHydro", True), ("order", 3), ("slopeLimiter", "minmod"),
@@ -627,8 +657,8 @@ def make_par(p: Project) -> str:
         m.update_from_elements()
         kv(f"sim_rho{c}", float(m.rho))
         kv(f"sim_tele{c}", float(m.tele))
-        kv(f"sim_tion{c}", float(m.tion))
-        kv(f"sim_trad{c}", float(m.trad))
+        kv(f"sim_tion{c}", m.temp("tion"))
+        kv(f"sim_trad{c}", m.temp("trad"))
         kv(f"ms_{m.name}A", float(m.A))
         kv(f"ms_{m.name}Z", float(m.Z))
         if m.Zmin is not None:
@@ -645,12 +675,13 @@ def make_par(p: Project) -> str:
             kv(f"ms_{m.name}Gamma", float(m.gamma))
         kv(f"eos_{m.name}EosType", m.eos_type)
         if m.eos_type == "eos_tab":
-            kv(f"eos_{m.name}SubType", m.eos_subtype)
+            kv(f"eos_{m.name}SubType", m.eos_kind)
             kv(f"eos_{m.name}TableFile", p.table_path(m.eos_table))
 
     L += _banner("TIME PARAMETERS")
     kv("tstep_change_factor", 1.10)
     kv("cfl", float(ph.cfl))
+    kv("eintSwitch", 1.0e-3)
     kv("dt_diff_factor", 1.0e100)
     kv("rt_dtFactor", 1.0e100)
     kv("hx_dtFactor", 1.0e100)
@@ -740,6 +771,17 @@ def make_customize_prolong(p: Project) -> str:
         return f.read().replace("SimulationMain/LaserSlab/", f"SimulationMain/{p.sim_name}/", 1)
 
 
+def extra_sources(p: Project) -> dict[str, str]:
+    """Patched FLASH source files that go into the simulation folder (setup uses a file in
+    the simulation folder instead of the unit's file with the same name)."""
+    out = {}
+    if p.uses_sesame():
+        name = "eos_tabReadSesameTables.F90"
+        with open(os.path.join(_TEMPLATES, "sesame", name), encoding="utf-8") as f:
+            out[name] = f.read()
+    return out
+
+
 def generate(p: Project, outdir: str) -> dict[str, str]:
     """Validate and write all files. Returns {filename: content}.
 
@@ -760,6 +802,7 @@ def generate(p: Project, outdir: str) -> dict[str, str]:
         "setup_command.txt": setup_command(p) + "\n",
         "README.txt": make_readme(p),
     }
+    files.update(extra_sources(p))
     os.makedirs(outdir, exist_ok=True)
     for name, text in files.items():
         with open(os.path.join(outdir, name), "w", encoding="utf-8") as f:
