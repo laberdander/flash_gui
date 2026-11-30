@@ -1836,9 +1836,11 @@ class ClusterTab(W.QWidget):
         self.make_jobs.setRange(1, 256)
         self.make_jobs.valueChanged.connect(lambda *_: self._save_settings())
         cf.addRow("make -j", self.make_jobs)
-        note = W.QLabel("“USER” in a path is replaced by the user name. ssh uses your keys, agent "
-                        "and ~/.ssh/config; BatchMode=yes makes it fail instead of asking for a "
-                        "password, so set up key login (ssh-copy-id) for both hosts first.")
+        note = W.QLabel("“USER” in a path is replaced by the user name. ssh uses your keys, agent, "
+                        "Kerberos ticket and ~/.ssh/config, as in the terminal the GUI was started "
+                        "from; BatchMode=yes makes it fail instead of asking for a password, so set "
+                        "up key login (ssh-copy-id) first. The jump host is skipped when the GUI "
+                        "already runs on it (e.g. on lxpool).")
         note.setWordWrap(True)
         cf.addRow(note)
         cols.addWidget(con, 3)
@@ -2241,7 +2243,7 @@ class ClusterTab(W.QWidget):
             self._log("✗ Set the login host first.")
             return
         self._log(f"Connecting to {cs.target()}"
-                  + (f" via {cs.jump_host}" if cs.jump_host.strip() else "") + " …")
+                  + (f" via {cluster.jump_host(cs)}" if cluster.jump_host(cs) else "") + " …")
         self._start(lambda log: cluster.test_connection(cs, log),
                     lambda ok: self._log("✓ connection works" if ok else "✗ connection failed"))
 
